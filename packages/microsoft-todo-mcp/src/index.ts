@@ -173,6 +173,7 @@ interface TodoTask {
   createdDateTime: string;
   lastModifiedDateTime: string;
   checklistItems?: ChecklistItem[];
+  recurrence?: { pattern?: { type?: string; interval?: number } } | null;
 }
 
 
@@ -280,9 +281,13 @@ server.registerTool(
         t.body && t.body.content && t.body.content.trim()
           ? ` — ${t.body.content.trim().substring(0, 100)}`
           : "";
+      const pattern = t.recurrence?.pattern;
+      const recurs = pattern?.type
+        ? ` (recurs: ${pattern.type}${pattern.interval && pattern.interval > 1 ? `/${pattern.interval}` : ""})`
+        : "";
       const updated = ` (updated: ${t.lastModifiedDateTime.split("T")[0]})`;
       lines.push(
-        `${num}. ${status} ${t.title}${due}${imp}${body}${updated} (id: ${t.id})`
+        `${num}. ${status} ${t.title}${due}${recurs}${imp}${body}${updated} (id: ${t.id})`
       );
 
       // Show checklist items as sub-items
@@ -328,6 +333,7 @@ server.registerTool(
         importance: t.importance,
         isReminderOn: t.isReminderOn,
         dueDateTime: t.dueDateTime,
+        recurrence: t.recurrence ?? null,
         completedDateTime: t.completedDateTime,
         createdDateTime: t.createdDateTime,
         lastModifiedDateTime: t.lastModifiedDateTime,
