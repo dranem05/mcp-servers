@@ -8,7 +8,7 @@ import { join } from "node:path";
 
 program
   .name("youtube-mcp")
-  .description("YouTube MCP server (channel stats + Analytics API + comment/description writes)")
+  .description("YouTube MCP server (channel stats + Analytics API + comment, video and live broadcast writes)")
   .requiredOption("--slug <slug>", "Channel token slug (names the credentials file: youtube-<slug>-credentials.json)")
   .option(
     "--token-dir <dir>",

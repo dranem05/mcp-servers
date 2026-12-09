@@ -3,7 +3,7 @@
 MCP server for YouTube channels: analytics (channel stats, raw
 [YouTube Analytics API](https://developers.google.com/youtube/analytics)
 queries, weekly Mon–Sun rollups) plus a small set of write tools for
-comments and video descriptions.
+comments, video metadata, thumbnails, and live broadcasts.
 
 ## Tools
 
@@ -16,12 +16,30 @@ comments and video descriptions.
 | `youtube_comment_reply` | Reply to an existing top-level comment. Write tool. |
 | `youtube_comment_update` | Edit a comment the authorized channel authored. Write tool. |
 | `youtube_video_update_description` | Replace a video's description without disturbing its other metadata. Write tool. |
+| `youtube_video_get` | Read a video's current metadata (title, description length, categoryId, privacyStatus, publishAt, made-for-kids flags, recordingDate, live-stream times and active chat ID). Read-only; use it to verify any write. |
+| `youtube_video_update_metadata` | Change any of title, privacyStatus, categoryId, selfDeclaredMadeForKids, recordingDate without disturbing anything else. Write tool. |
+| `youtube_video_set_thumbnail` | Upload a local JPEG or PNG (up to 2 MiB) as a video's custom thumbnail. Write tool. |
+| `youtube_broadcast_update` | Set a live broadcast's latency preference (normal, low, ultraLow) before it starts. Write tool. |
+| `youtube_chat_moderator_add` | Make a channel a live-chat moderator via a broadcast's chat. Write tool. |
 
 ### Write tools
 
-These four call the Data API's `commentThreads`/`comments`/`videos` write
-endpoints and need the additional OAuth scope described under
-"Authentication" below.
+These call the Data API's write endpoints and need the additional OAuth
+scope described under "Authentication" below. Every write is checked
+before the API is called: malformed input, a credential without a write
+scope, and (for video and broadcast writes) a video or broadcast the
+authorized channel does not own are all refused with a specific message.
+
+| Tool | Endpoint | Parts sent | Accepted scopes |
+|---|---|---|---|
+| `youtube_comment_post` | `commentThreads.insert` | `snippet` | `youtube.force-ssl` |
+| `youtube_comment_reply` | `comments.insert` | `snippet` | `youtube.force-ssl` |
+| `youtube_comment_update` | `comments.update` | `snippet` | `youtube.force-ssl` |
+| `youtube_video_update_description` | `videos.update` | `snippet` | `youtube`, `youtube.force-ssl`, `youtubepartner` |
+| `youtube_video_update_metadata` | `videos.update` | only the parts holding a passed field: `snippet`, `status`, `recordingDetails` | `youtube`, `youtube.force-ssl`, `youtubepartner` |
+| `youtube_video_set_thumbnail` | `thumbnails.set` (media upload) | n/a | `youtube`, `youtube.force-ssl`, `youtubepartner`, `youtube.upload` |
+| `youtube_broadcast_update` | `liveBroadcasts.update` | `contentDetails` | `youtube`, `youtube.force-ssl` |
+| `youtube_chat_moderator_add` | `liveChatModerators.insert` | `snippet` | `youtube`, `youtube.force-ssl` |
 
 - **No pin tool, on purpose.** The Data API has no endpoint to pin a
   comment (`comments.setModerationStatus` is comment moderation, a
@@ -45,6 +63,50 @@ endpoints and need the additional OAuth scope described under
   you notice if one is now stale relative to the description you just
   changed, but it does not update them; do that with a separate
   `videos.update` call using `part=localizations` if needed.
+- **`youtube_video_update_metadata` is the same read-modify-write, across
+  parts.** `videos.update` replaces every part it is sent: omitted fields
+  are cleared (description, tags) or reset to defaults (`embeddable` and
+  `publicStatsViewable` to false, `license` to `youtube`,
+  `defaultAudioLanguage` to `en-US`). The tool reads the video, copies each
+  part a passed field lives in exactly as returned, changes only that
+  field, and sends only those parts. Output-only `status` fields
+  (`uploadStatus`, `madeForKids`, and the failure/rejection reasons) are
+  left out of the request. It refuses, before calling the API, a title over
+  100 characters or containing `<` or `>`, a privacyStatus other than
+  public/unlisted/private, a non-numeric categoryId, a recordingDate that
+  is not an ISO 8601 date-time with a timezone, and moving a video with a
+  scheduled `publishAt` to public or unlisted (that would silently cancel
+  the schedule).
+- **`youtube_video_set_thumbnail` checks the file locally first.** The file
+  must exist, be a JPEG or PNG by its signature bytes (not its extension),
+  and be at most 2 MiB. The API accepts larger files for most videos, but
+  only 2 MiB for videos in the Movies category, and YouTube's thumbnail
+  guidance is "under 2 MB", so 2 MiB is the limit that works everywhere.
+  The channel must be allowed to use custom thumbnails; otherwise the API
+  returns 403.
+- **`youtube_broadcast_update` re-sends the rest of `contentDetails`.** The
+  update requires the monitor-stream settings on every call and turns
+  closed captions off if they are omitted, so the tool reads the broadcast
+  and sends its `contentDetails` back with only `latencyPreference`
+  changed. The deprecated `enableLowLatency` flag, if present, is set to
+  match (the API rejects a mismatch), and the deprecated
+  `enableClosedCaptions` flag is dropped when `closedCaptionsType` carries
+  the same setting. YouTube locks latency once a broadcast enters testing,
+  so the tool refuses broadcasts that are not in the `created` or `ready`
+  state, low/ultraLow on a broadcast with a stream delay, and ultraLow on a
+  broadcast with closed captions. A broadcast's ID is the same as its
+  video's ID.
+- **`youtube_chat_moderator_add` is channel-wide.** It reads the
+  broadcast's `snippet.liveChatId` and calls `liveChatModerators.insert`.
+  Per the API reference, the moderator role applies to all live chats on
+  the channel that owns the chat, not only that broadcast. It fails clearly
+  when the broadcast has no live chat (chat disabled, or the broadcast has
+  completed). The new moderator is identified by channel ID (`UC...`); a
+  `@handle` is refused.
+- **Not available through the API, so no tools:** pinning a comment (see
+  above), the live chat replay setting, and turning on automatic captions.
+  Neither the `video` nor the `liveBroadcast` resource has a property for
+  either setting; set them in YouTube Studio.
 
 ## Setup
 
@@ -64,9 +126,10 @@ https://www.googleapis.com/auth/youtube.readonly
 https://www.googleapis.com/auth/yt-analytics.readonly
 ```
 
-Add this scope too if you want the **write tools** (`youtube_comment_post`,
-`youtube_comment_reply`, `youtube_comment_update`,
-`youtube_video_update_description`) to work:
+Add this scope too if you want the **write tools** (the comment tools,
+`youtube_video_update_description`, `youtube_video_update_metadata`,
+`youtube_video_set_thumbnail`, `youtube_broadcast_update`, and
+`youtube_chat_moderator_add`) to work:
 
 ```
 https://www.googleapis.com/auth/youtube.force-ssl
@@ -76,10 +139,9 @@ This is deliberately **opt-in, not requested by default.** Asking for a
 write scope when the caller only wants analytics is a real cost — a wider
 consent screen, and a token that can mutate a channel's public content
 sitting around for a use case that never needed to. Request it only when
-you actually intend to use the write tools. (Note for `videos.update`
-specifically: it also accepts the broader `youtube` or `youtubepartner`
-scopes if you already hold one of those for other reasons — `force-ssl`
-alone does not need to be requested twice.)
+you actually intend to use the write tools. `force-ssl` alone covers every
+write tool; some endpoints also accept broader scopes you may already hold
+(see the table under "Write tools").
 
 **Important:** at the Google account chooser, pick the **channel identity** you
 want analytics for. Brand-account channels appear as their own entry, separate
@@ -162,6 +224,13 @@ the first tool call reports exactly what's missing.
   with identifying values replaced by placeholders; the test asserts that
   title, categoryId, tags, and defaultLanguage all survive a description
   change untouched — not just that the description itself changed.
+- `youtube_video_update_metadata` and `youtube_broadcast_update` have the
+  same kind of test: each builds its request body from a `videos.list` or
+  `liveBroadcasts.list` fixture and asserts that every field it did not
+  change is carried over byte-identical, including a description with
+  zero-width characters, trailing spaces, and mixed-direction text. Each
+  input guard has a test, and a handler-level test drives the tools through
+  an MCP client to show invalid input is refused before any API call.
 
 ## License
 
