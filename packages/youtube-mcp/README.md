@@ -26,10 +26,13 @@ comments, video metadata, thumbnails, and live broadcasts.
 ### Write tools
 
 These call the Data API's write endpoints and need the additional OAuth
-scope described under "Authentication" below. Every write is checked
-before the API is called: malformed input, a credential without a write
-scope, and (for video and broadcast writes) a video or broadcast the
-authorized channel does not own are all refused with a specific message.
+scope described under "Authentication" below. Malformed input and a
+credential without a write scope are refused before the API is called,
+with a specific message. Video and broadcast writes also read the
+resource first and refuse one whose channel differs from the authorized
+channel. That ownership pre-check is best-effort: it is skipped when
+either channel ID is unavailable, and the API still enforces ownership
+itself, rejecting a write to a resource the channel does not own.
 
 | Tool | Endpoint | Parts sent | Accepted scopes |
 |---|---|---|---|
@@ -79,7 +82,9 @@ authorized channel does not own are all refused with a specific message.
   recordingDate, and moving a video with a scheduled `publishAt` to public
   or unlisted (that would silently cancel the schedule).
   recordingDate takes a date (`2026-01-31`) or an ISO 8601 date-time with a
-  timezone; YouTube stores the date only and drops any time. Any update that
+  timezone. YouTube stores the date only, and the date is taken as written:
+  the time and offset are ignored, so `2026-01-31T21:00:00-05:00` stores
+  2026-01-31, not the UTC date. Any update that
   sends `recordingDetails` also clears the deprecated recordingDetails
   location fields.
 - **Reset-on-omit warnings.** If the read lacked a field that
@@ -89,11 +94,12 @@ authorized channel does not own are all refused with a specific message.
   ahead, and the result of `youtube_video_update_metadata` or
   `youtube_video_update_description` carries a `warnings` array naming each
   field and the value YouTube will set.
-- **`youtube_video_set_thumbnail` checks the file locally first.** The file
-  must exist, be a JPEG or PNG by its signature bytes (not its extension),
+- **`youtube_video_set_thumbnail` checks the file locally first.** The path
+  must be absolute, and the file must exist, be a JPEG or PNG by its signature bytes (not its extension),
   and be at most 2 MiB. The API accepts larger files for most videos, but
   only 2 MiB for videos in the Movies category, and YouTube's thumbnail
   guidance is "under 2 MB", so 2 MiB is the limit that works everywhere.
+  The file is read once, and those checked bytes are what gets uploaded.
   The channel must be allowed to use custom thumbnails; otherwise the API
   returns 403.
 - **`youtube_broadcast_update` re-sends the rest of `contentDetails`.** The

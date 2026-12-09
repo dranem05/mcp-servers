@@ -33,15 +33,19 @@ export function assertVideoId(name: string, value: string): void {
 // recordingDetails.recordingDate input: either a bare date (YYYY-MM-DD) or
 // an ISO 8601 date-time with an explicit timezone, the form the API
 // documents (YYYY-MM-DDThh:mm:ss.sssZ). Seconds and fractional seconds are
-// optional; a zone-less time is not accepted, since the API would have to
-// guess the timezone. YouTube stores the date only and drops any time.
+// optional; a zone-less time is not accepted. Only the calendar date as
+// written is used (see recordingDateForRequest), but the whole value must
+// still be well-formed so a typo is caught rather than half-used.
 const RECORDING_DATE_RE =
-  /^(\d{4})-(\d{2})-(\d{2})(?:T(\d{2}):(\d{2})(?::(\d{2})(?:\.\d{1,9})?)?(Z|[+-]\d{2}:\d{2}))?$/;
+  /^(\d{4})-(\d{2})-(\d{2})(?:T(\d{2}):(\d{2})(?::(\d{2})(?:\.\d{1,9})?)?(?:Z|[+-](\d{2}):(\d{2})))?$/;
+
+// UTC offsets in use run from -12:00 to +14:00.
+const MAX_OFFSET_HOURS = 14;
 
 function isValidRecordingDate(value: string): boolean {
   const m = RECORDING_DATE_RE.exec(value);
   if (!m) return false;
-  const [, y, mo, d, h = "0", mi = "0", s] = m;
+  const [, y, mo, d, h = "0", mi = "0", s, offH = "0", offM = "0"] = m;
   const year = Number(y);
   const month = Number(mo);
   const day = Number(d);
@@ -50,6 +54,7 @@ function isValidRecordingDate(value: string): boolean {
   const daysInMonth = new Date(Date.UTC(year, month, 0)).getUTCDate();
   if (day < 1 || day > daysInMonth) return false;
   if (Number(h) > 23 || Number(mi) > 59 || (s !== undefined && Number(s) > 59)) return false;
+  if (Number(offH) > MAX_OFFSET_HOURS || Number(offM) > 59) return false;
   return true;
 }
 
@@ -102,12 +107,14 @@ export function validateMetadataChanges(changes: MetadataChanges): void {
 }
 
 /**
- * The recordingDate value to send. A bare date is expanded to midnight UTC,
- * the API's documented date-time form; YouTube keeps only the date either
- * way. A date-time is sent as given.
+ * The recordingDate value to send: the calendar date exactly as written,
+ * at midnight UTC. YouTube stores the date only, and converting a
+ * date-time with an offset to UTC first could move it to the neighboring
+ * day (2026-01-31T21:00:00-05:00 is 2026-02-01 in UTC), so the time and
+ * offset are dropped here instead. Expects input that passed validation.
  */
 export function recordingDateForRequest(recordingDate: string): string {
-  return /^\d{4}-\d{2}-\d{2}$/.test(recordingDate) ? `${recordingDate}T00:00:00Z` : recordingDate;
+  return `${recordingDate.slice(0, 10)}T00:00:00Z`;
 }
 
 // status fields the API documents as output-only. They are computed by
@@ -182,8 +189,12 @@ export function buildMetadataUpdate(video: youtube_v3.Schema$Video, changes: Met
 
   if (changes.recordingDate !== undefined) {
     // recordingDetails is absent on videos that never had one set; an empty
-    // starting point is then the faithful copy.
+    // starting point is then the faithful copy. The deprecated location
+    // fields are not re-sent: YouTube clears them on any update that sends
+    // recordingDetails, and echoing a deprecated field risks rejection.
     const recordingDetails: youtube_v3.Schema$VideoRecordingDetails = { ...(video.recordingDetails ?? {}) };
+    delete recordingDetails.location;
+    delete recordingDetails.locationDescription;
     recordingDetails.recordingDate = recordingDateForRequest(changes.recordingDate);
     part.push("recordingDetails");
     requestBody.recordingDetails = recordingDetails;

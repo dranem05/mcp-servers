@@ -1,9 +1,9 @@
 import { test, after } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync, mkdirSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync, mkdirSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { checkThumbnailFile, MAX_THUMBNAIL_BYTES } from "./thumbnail.js";
+import { join, relative } from "node:path";
+import { loadThumbnailFile, MAX_THUMBNAIL_BYTES } from "./thumbnail.js";
 
 const dir = mkdtempSync(join(tmpdir(), "youtube-mcp-thumb-"));
 after(() => rmSync(dir, { recursive: true, force: true }));
@@ -22,40 +22,58 @@ function file(name: string, head: number[], totalBytes = head.length): string {
 }
 
 test("a JPEG is accepted and reported as image/jpeg", () => {
-  assert.deepEqual(checkThumbnailFile(file("a.jpg", JPEG_HEAD, 1000)), { mimeType: "image/jpeg", sizeBytes: 1000 });
+  const loaded = loadThumbnailFile(file("a.jpg", JPEG_HEAD, 1000));
+  assert.equal(loaded.mimeType, "image/jpeg");
+  assert.equal(loaded.sizeBytes, 1000);
 });
 
 test("a PNG is accepted and reported as image/png", () => {
-  assert.deepEqual(checkThumbnailFile(file("a.png", PNG_HEAD, 2000)), { mimeType: "image/png", sizeBytes: 2000 });
+  const loaded = loadThumbnailFile(file("a.png", PNG_HEAD, 2000));
+  assert.equal(loaded.mimeType, "image/png");
+  assert.equal(loaded.sizeBytes, 2000);
 });
 
 test("the type comes from the signature bytes, not the extension", () => {
-  assert.equal(checkThumbnailFile(file("png-named.jpg", PNG_HEAD)).mimeType, "image/png");
-  assert.throws(() => checkThumbnailFile(file("webp-named.jpg", WEBP_HEAD)), /not a JPEG or PNG/);
+  assert.equal(loadThumbnailFile(file("png-named.jpg", PNG_HEAD)).mimeType, "image/png");
+  assert.throws(() => loadThumbnailFile(file("webp-named.jpg", WEBP_HEAD)), /not a JPEG or PNG/);
 });
 
 test("guard: GIF and WebP are refused", () => {
-  assert.throws(() => checkThumbnailFile(file("a.gif", GIF_HEAD)), /not a JPEG or PNG/);
-  assert.throws(() => checkThumbnailFile(file("a.webp", WEBP_HEAD)), /not a JPEG or PNG/);
+  assert.throws(() => loadThumbnailFile(file("a.gif", GIF_HEAD)), /not a JPEG or PNG/);
+  assert.throws(() => loadThumbnailFile(file("a.webp", WEBP_HEAD)), /not a JPEG or PNG/);
 });
 
 test("guard: an empty or truncated file is refused", () => {
-  assert.throws(() => checkThumbnailFile(file("empty.png", [])), /not a JPEG or PNG/);
-  assert.throws(() => checkThumbnailFile(file("trunc.png", PNG_HEAD.slice(0, 4))), /not a JPEG or PNG/);
+  assert.throws(() => loadThumbnailFile(file("empty.png", [])), /not a JPEG or PNG/);
+  assert.throws(() => loadThumbnailFile(file("trunc.png", PNG_HEAD.slice(0, 4))), /not a JPEG or PNG/);
 });
 
 test("guard: exactly 2 MiB passes, one byte more is refused", () => {
   assert.equal(MAX_THUMBNAIL_BYTES, 2 * 1024 * 1024);
-  assert.doesNotThrow(() => checkThumbnailFile(file("max.jpg", JPEG_HEAD, MAX_THUMBNAIL_BYTES)));
-  assert.throws(() => checkThumbnailFile(file("over.jpg", JPEG_HEAD, MAX_THUMBNAIL_BYTES + 1)), /2097153 bytes/);
+  assert.doesNotThrow(() => loadThumbnailFile(file("max.jpg", JPEG_HEAD, MAX_THUMBNAIL_BYTES)));
+  assert.throws(() => loadThumbnailFile(file("over.jpg", JPEG_HEAD, MAX_THUMBNAIL_BYTES + 1)), /2097153 bytes/);
 });
 
 test("guard: a missing file is refused", () => {
-  assert.throws(() => checkThumbnailFile(join(dir, "does-not-exist.jpg")), /not found/);
+  assert.throws(() => loadThumbnailFile(join(dir, "does-not-exist.jpg")), /not found/);
 });
 
 test("guard: a directory is refused", () => {
   const sub = join(dir, "a-directory.jpg");
   mkdirSync(sub);
-  assert.throws(() => checkThumbnailFile(sub), /not a regular file/);
+  assert.throws(() => loadThumbnailFile(sub), /not a regular file/);
+});
+
+test("the returned data is the whole file, the buffer that was checked and is uploaded", () => {
+  const p = file("bytes.png", PNG_HEAD, 5000);
+  const loaded = loadThumbnailFile(p);
+  assert.ok(Buffer.isBuffer(loaded.data));
+  assert.equal(loaded.data.length, loaded.sizeBytes);
+  assert.ok(loaded.data.equals(readFileSync(p)));
+});
+
+test("guard: a relative path is refused, even one that resolves to a valid file", () => {
+  const p = file("rel.jpg", JPEG_HEAD, 100);
+  assert.throws(() => loadThumbnailFile(relative(process.cwd(), p)), /must be absolute/);
+  assert.throws(() => loadThumbnailFile("thumb.jpg"), /must be absolute/);
 });
