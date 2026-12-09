@@ -68,6 +68,9 @@ const refusals: Array<{ tool: string; args: Record<string, unknown>; expect: Reg
   { tool: "youtube_broadcast_update", args: { broadcastId: "x", latencyPreference: "low" }, expect: /broadcastId must be/ },
   { tool: "youtube_chat_moderator_add", args: { broadcastId: VIDEO, channelId: "@somehandle" }, expect: /channelId must be/ },
   { tool: "youtube_chat_moderator_add", args: { broadcastId: "x", channelId: CHANNEL }, expect: /broadcastId must be/ },
+  { tool: "youtube_chat_moderator_remove", args: { broadcastId: VIDEO, channelId: "@somehandle" }, expect: /channelId must be/ },
+  { tool: "youtube_chat_moderator_remove", args: { broadcastId: VIDEO, channelId: "UCshort" }, expect: /channelId must be/ },
+  { tool: "youtube_chat_moderator_remove", args: { broadcastId: "x", channelId: CHANNEL }, expect: /broadcastId must be/ },
 ];
 
 for (const { tool, args, expect } of refusals) {
@@ -86,6 +89,7 @@ const validCalls: Array<{ tool: string; args: Record<string, unknown> }> = [
   { tool: "youtube_video_set_thumbnail", args: { videoId: VIDEO, filePath: goodJpeg } },
   { tool: "youtube_broadcast_update", args: { broadcastId: VIDEO, latencyPreference: "low" } },
   { tool: "youtube_chat_moderator_add", args: { broadcastId: VIDEO, channelId: CHANNEL } },
+  { tool: "youtube_chat_moderator_remove", args: { broadcastId: VIDEO, channelId: CHANNEL } },
 ];
 
 for (const { tool, args } of validCalls) {

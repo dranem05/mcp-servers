@@ -1,0 +1,62 @@
+{
+  "pages": [
+    {
+      "kind": "youtube#liveChatModeratorListResponse",
+      "etag": "PLACEHOLDER_ETAG_PAGE_1",
+      "nextPageToken": "PLACEHOLDER_PAGE_TOKEN_2",
+      "pageInfo": { "totalResults": 3, "resultsPerPage": 2 },
+      "items": [
+        {
+          "kind": "youtube#liveChatModerator",
+          "etag": "PLACEHOLDER_MOD_ETAG_1",
+          "id": "PLACEHOLDER_MODERATOR_ID_1",
+          "snippet": {
+            "moderatorDetails": {
+              "channelId": "UCbbbbbbbbbbbbbbbbbbbbbb",
+              "channelUrl": "http://www.youtube.com/channel/UCbbbbbbbbbbbbbbbbbbbbbb",
+              "displayName": "Placeholder Moderator One",
+              "profileImageUrl": "https://yt3.ggpht.com/placeholder-one"
+            },
+            "liveChatId": "PLACEHOLDER_LIVE_CHAT_ID_READY"
+          }
+        },
+        {
+          "kind": "youtube#liveChatModerator",
+          "etag": "PLACEHOLDER_MOD_ETAG_2",
+          "id": "PLACEHOLDER_MODERATOR_ID_2",
+          "snippet": {
+            "moderatorDetails": {
+              "channelId": "UCcccccccccccccccccccccc",
+              "channelUrl": "http://www.youtube.com/channel/UCcccccccccccccccccccccc",
+              "displayName": "Placeholder Moderator Two",
+              "profileImageUrl": "https://yt3.ggpht.com/placeholder-two"
+            },
+            "liveChatId": "PLACEHOLDER_LIVE_CHAT_ID_READY"
+          }
+        }
+      ]
+    },
+    {
+      "kind": "youtube#liveChatModeratorListResponse",
+      "etag": "PLACEHOLDER_ETAG_PAGE_2",
+      "prevPageToken": "PLACEHOLDER_PAGE_TOKEN_1",
+      "pageInfo": { "totalResults": 3, "resultsPerPage": 2 },
+      "items": [
+        {
+          "kind": "youtube#liveChatModerator",
+          "etag": "PLACEHOLDER_MOD_ETAG_3",
+          "id": "PLACEHOLDER_MODERATOR_ID_3",
+          "snippet": {
+            "moderatorDetails": {
+              "channelId": "UCdddddddddddddddddddddd",
+              "channelUrl": "http://www.youtube.com/channel/UCdddddddddddddddddddddd",
+              "displayName": "Placeholder Moderator Three",
+              "profileImageUrl": "https://yt3.ggpht.com/placeholder-three"
+            },
+            "liveChatId": "PLACEHOLDER_LIVE_CHAT_ID_READY"
+          }
+        }
+      ]
+    }
+  ]
+}

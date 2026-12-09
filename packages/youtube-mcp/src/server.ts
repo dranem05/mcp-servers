@@ -12,6 +12,7 @@ import {
   validateMetadataChanges,
 } from "./video-metadata.js";
 import { checkThumbnailFile } from "./thumbnail.js";
+import { removeChatModerator } from "./moderators.js";
 import {
   assertBroadcastId,
   assertChannelId,
@@ -63,9 +64,9 @@ function mondayOf(dateStr: string): string {
 // OAuth scopes for the write tools, per each method's documented scope
 // list. `comments.insert`/`comments.update` accept exactly one scope
 // (force-ssl); `videos.update` accepts youtube, youtubepartner or force-ssl;
-// `thumbnails.set` also accepts youtube.upload; `liveBroadcasts.update` and
-// `liveChatModerators.insert` accept youtube or force-ssl. See each tool's
-// assertScope() call.
+// `thumbnails.set` also accepts youtube.upload; `liveBroadcasts.update`,
+// `liveChatModerators.insert` and `liveChatModerators.delete` accept youtube
+// or force-ssl. See each tool's assertScope() call.
 const SCOPE_FORCE_SSL = "https://www.googleapis.com/auth/youtube.force-ssl";
 const SCOPE_YOUTUBE = "https://www.googleapis.com/auth/youtube";
 const SCOPE_YOUTUBE_PARTNER = "https://www.googleapis.com/auth/youtubepartner";
@@ -599,6 +600,45 @@ export function createServer(ctx: ServerContext): McpServer {
         });
 
         return textResult(res.data);
+      } catch (e) {
+        return errorResult(e);
+      }
+    }
+  );
+
+  server.tool(
+    "youtube_chat_moderator_remove",
+    "Remove a channel as a live-chat moderator, using a broadcast's live chat to place the request; the inverse of youtube_chat_moderator_add. " +
+      "Per the API, removal applies to all live chats on the channel that owns the chat. " +
+      "liveChatModerators.delete takes a moderator ID, not a channel ID, so this pages through the chat's moderator list to find the channel first. " +
+      "If the channel is not listed, returns removed:false and deletes nothing. The list covers standard moderators only; a managing moderator is not listed and must be removed in YouTube Studio. " +
+      "Fails before any write when the broadcast has no live chat. " +
+      "Requires the youtube or youtube.force-ssl OAuth scope.",
+    {
+      broadcastId: z.string().describe("Live broadcast ID (the same as the broadcast's video ID) whose chat to use"),
+      channelId: z.string().describe('Channel ID of the moderator to remove: 24 characters starting with "UC", not a @handle'),
+    },
+    async ({ broadcastId, channelId }) => {
+      try {
+        assertBroadcastId(broadcastId);
+        assertChannelId(channelId);
+        // delete accepts youtube or force-ssl; list also accepts
+        // youtube.readonly, so the delete's scopes are the binding ones.
+        assertScope(ctx.getScopes(), [SCOPE_YOUTUBE, SCOPE_FORCE_SSL], "Removing a live chat moderator");
+
+        const broadcast = await fetchBroadcast(broadcastId, ["snippet", "status"]);
+        await assertOwnedBy(broadcast.snippet?.channelId, "Broadcast", broadcastId);
+        const liveChatId = liveChatIdOf(broadcast);
+
+        const result = await removeChatModerator(
+          {
+            list: (params) => dataApi().liveChatModerators.list(params),
+            delete: (params) => dataApi().liveChatModerators.delete(params),
+          },
+          liveChatId,
+          channelId
+        );
+        return textResult(result);
       } catch (e) {
         return errorResult(e);
       }
