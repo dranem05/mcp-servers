@@ -59,7 +59,7 @@ const refusals: Array<{ tool: string; args: Record<string, unknown>; expect: Reg
   { tool: "youtube_video_update_metadata", args: { videoId: VIDEO, title: "" }, expect: /empty/ },
   { tool: "youtube_video_update_metadata", args: { videoId: VIDEO, privacyStatus: "hidden" }, expect: /privacyStatus|invalid/i },
   { tool: "youtube_video_update_metadata", args: { videoId: VIDEO, categoryId: "music" }, expect: /categoryId/ },
-  { tool: "youtube_video_update_metadata", args: { videoId: VIDEO, recordingDate: "2026-01-20" }, expect: /recordingDate/ },
+  { tool: "youtube_video_update_metadata", args: { videoId: VIDEO, recordingDate: "2026-01-20T09:30" }, expect: /recordingDate/ },
   { tool: "youtube_video_set_thumbnail", args: { videoId: VIDEO, filePath: join(dir, "missing.jpg") }, expect: /not found/ },
   { tool: "youtube_video_set_thumbnail", args: { videoId: VIDEO, filePath: gif }, expect: /not a JPEG or PNG/ },
   { tool: "youtube_video_set_thumbnail", args: { videoId: VIDEO, filePath: tooBig }, expect: /2097153 bytes/ },

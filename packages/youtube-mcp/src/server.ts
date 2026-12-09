@@ -7,6 +7,7 @@ import { createReadStream } from "node:fs";
 import {
   assertVideoId,
   buildMetadataUpdate,
+  omittedFieldResetWarnings,
   PRIVACY_STATUSES,
   summarizeVideo,
   validateMetadataChanges,
@@ -355,6 +356,7 @@ export function createServer(ctx: ServerContext): McpServer {
     "Replace a video's description, preserving every other snippet field (title, categoryId, tags, defaultLanguage, defaultAudioLanguage). " +
       "This is a strict read-modify-write: videos.update replaces the whole `snippet` part, so a naive description-only payload would silently wipe the rest. " +
       `Rejects videos the authorized channel does not own, and descriptions over ${MAX_DESCRIPTION_LENGTH} characters, before calling the API. ` +
+      "If the read lacked snippet.defaultAudioLanguage, YouTube resets it to en-US; the result's `warnings` says so when that happens. " +
       "Per-language localized descriptions in the video's `localizations` are untouched by this call (a snippet-only update cannot reach them) and are reported back if present, so a stale localized override doesn't go unnoticed. " +
       "Requires a write-capable OAuth scope (youtube, youtube.force-ssl, or youtubepartner).",
     {
@@ -391,11 +393,10 @@ export function createServer(ctx: ServerContext): McpServer {
         }
 
         const mergedSnippet = buildUpdatedSnippet(video.snippet, description);
+        const request = { part: ["snippet"], requestBody: { id: videoId, snippet: mergedSnippet } };
+        const warnings = omittedFieldResetWarnings(request);
 
-        const res = await dataApi().videos.update({
-          part: ["snippet"],
-          requestBody: { id: videoId, snippet: mergedSnippet },
-        });
+        const res = await dataApi().videos.update(request);
 
         const localizedLanguages = Object.keys(video.localizations ?? {});
 
@@ -405,6 +406,7 @@ export function createServer(ctx: ServerContext): McpServer {
           description: res.data.snippet?.description,
           categoryId: res.data.snippet?.categoryId,
           tags: res.data.snippet?.tags,
+          ...(warnings.length ? { warnings } : {}),
           ...(localizedLanguages.length
             ? {
                 localizationsNotUpdated: {
@@ -448,7 +450,9 @@ export function createServer(ctx: ServerContext): McpServer {
     "youtube_video_update_metadata",
     "Change one or more of a video's title, privacyStatus, categoryId, selfDeclaredMadeForKids, or recordingDate, leaving everything else as it is. " +
       "videos.update replaces each part it is sent whole, so this reads the video first and re-sends every other field of each touched part unchanged; parts with no change are not sent. " +
-      "Rejects, before calling the API: no fields passed, a title over 100 characters or containing < or >, an unknown privacyStatus, a non-numeric categoryId, a recordingDate that is not an ISO 8601 date-time with a timezone, videos the authorized channel does not own, and moving a scheduled (publishAt) video to public or unlisted. " +
+      "recordingDate takes a date (YYYY-MM-DD) or an ISO 8601 date-time with a timezone; YouTube stores the date only and drops any time. Any update that sends recordingDetails also clears the deprecated recordingDetails location fields, which YouTube no longer accepts. " +
+      "When the read lacked a field YouTube resets on omission (snippet.defaultAudioLanguage to en-US; status.embeddable and status.publicStatsViewable to false; status.license to youtube) in a part being sent, the update still goes ahead and the result's `warnings` names each reset. " +
+      "Rejects, before calling the API: no fields passed, a title over 100 characters or containing < or >, an unknown privacyStatus, a non-numeric categoryId, a malformed recordingDate, videos the authorized channel does not own, and moving a scheduled (publishAt) video to public or unlisted. " +
       "Requires a write-capable OAuth scope (youtube, youtube.force-ssl, or youtubepartner).",
     {
       videoId: z.string().describe("Target video ID"),
@@ -459,7 +463,7 @@ export function createServer(ctx: ServerContext): McpServer {
       recordingDate: z
         .string()
         .optional()
-        .describe("ISO 8601 date-time with timezone, e.g. 2026-01-31T00:00:00.000Z"),
+        .describe("Date (2026-01-31) or ISO 8601 date-time with timezone; YouTube keeps the date only"),
     },
     async ({ videoId, title, privacyStatus, categoryId, selfDeclaredMadeForKids, recordingDate }) => {
       try {
@@ -476,6 +480,7 @@ export function createServer(ctx: ServerContext): McpServer {
         await assertOwnedBy(video.snippet?.channelId, "Video", videoId);
 
         const request = buildMetadataUpdate(video, changes);
+        const warnings = omittedFieldResetWarnings(request);
         const res = await dataApi().videos.update(request);
 
         return textResult({
@@ -487,6 +492,7 @@ export function createServer(ctx: ServerContext): McpServer {
           publishAt: res.data.status?.publishAt,
           selfDeclaredMadeForKids: res.data.status?.selfDeclaredMadeForKids,
           recordingDate: res.data.recordingDetails?.recordingDate,
+          ...(warnings.length ? { warnings } : {}),
         });
       } catch (e) {
         return errorResult(e);

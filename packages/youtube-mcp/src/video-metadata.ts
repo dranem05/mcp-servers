@@ -30,17 +30,18 @@ export function assertVideoId(name: string, value: string): void {
   }
 }
 
-// ISO 8601 date-time with an explicit timezone, the form the API documents
-// for recordingDetails.recordingDate (YYYY-MM-DDThh:mm:ss.sssZ). Seconds and
-// fractional seconds are optional; a bare date or a zone-less time is not
-// accepted, since the API would have to guess the timezone.
-const ISO_DATETIME_RE =
-  /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2})(?:\.\d{1,9})?)?(Z|[+-]\d{2}:\d{2})$/;
+// recordingDetails.recordingDate input: either a bare date (YYYY-MM-DD) or
+// an ISO 8601 date-time with an explicit timezone, the form the API
+// documents (YYYY-MM-DDThh:mm:ss.sssZ). Seconds and fractional seconds are
+// optional; a zone-less time is not accepted, since the API would have to
+// guess the timezone. YouTube stores the date only and drops any time.
+const RECORDING_DATE_RE =
+  /^(\d{4})-(\d{2})-(\d{2})(?:T(\d{2}):(\d{2})(?::(\d{2})(?:\.\d{1,9})?)?(Z|[+-]\d{2}:\d{2}))?$/;
 
-function isValidIsoDateTime(value: string): boolean {
-  const m = ISO_DATETIME_RE.exec(value);
+function isValidRecordingDate(value: string): boolean {
+  const m = RECORDING_DATE_RE.exec(value);
   if (!m) return false;
-  const [, y, mo, d, h, mi, s] = m;
+  const [, y, mo, d, h = "0", mi = "0", s] = m;
   const year = Number(y);
   const month = Number(mo);
   const day = Number(d);
@@ -93,11 +94,20 @@ export function validateMetadataChanges(changes: MetadataChanges): void {
     throw new Error("selfDeclaredMadeForKids must be true or false.");
   }
 
-  if (recordingDate !== undefined && !isValidIsoDateTime(recordingDate)) {
+  if (recordingDate !== undefined && !isValidRecordingDate(recordingDate)) {
     throw new Error(
-      `recordingDate must be an ISO 8601 date-time with a timezone, e.g. 2026-01-31T00:00:00.000Z, got: ${JSON.stringify(recordingDate)}`
+      `recordingDate must be a date (2026-01-31) or an ISO 8601 date-time with a timezone (2026-01-31T00:00:00.000Z), got: ${JSON.stringify(recordingDate)}`
     );
   }
+}
+
+/**
+ * The recordingDate value to send. A bare date is expanded to midnight UTC,
+ * the API's documented date-time form; YouTube keeps only the date either
+ * way. A date-time is sent as given.
+ */
+export function recordingDateForRequest(recordingDate: string): string {
+  return /^\d{4}-\d{2}-\d{2}$/.test(recordingDate) ? `${recordingDate}T00:00:00Z` : recordingDate;
 }
 
 // status fields the API documents as output-only. They are computed by
@@ -174,12 +184,44 @@ export function buildMetadataUpdate(video: youtube_v3.Schema$Video, changes: Met
     // recordingDetails is absent on videos that never had one set; an empty
     // starting point is then the faithful copy.
     const recordingDetails: youtube_v3.Schema$VideoRecordingDetails = { ...(video.recordingDetails ?? {}) };
-    recordingDetails.recordingDate = changes.recordingDate;
+    recordingDetails.recordingDate = recordingDateForRequest(changes.recordingDate);
     part.push("recordingDetails");
     requestBody.recordingDetails = recordingDetails;
   }
 
   return { part, requestBody };
+}
+
+// Fields videos.update resets to a default, rather than leaving alone, when
+// a sent part omits them. Keyed by part; values are the default YouTube
+// applies.
+const RESET_ON_OMIT: Record<string, Record<string, unknown>> = {
+  snippet: { defaultAudioLanguage: "en-US" },
+  status: { embeddable: false, publicStatsViewable: false, license: "youtube" },
+};
+
+/**
+ * Names each field that `request` omits from a part it sends and that
+ * videos.update will therefore reset to a default. The read-modify-write
+ * re-sends every field the read returned, so a field is only missing here
+ * when the read lacked it; the reset may then change the video, and the
+ * caller should know. Returns an empty array when nothing will be reset.
+ */
+export function omittedFieldResetWarnings(request: VideosUpdateRequest): string[] {
+  const warnings: string[] = [];
+  for (const part of request.part) {
+    const defaults = RESET_ON_OMIT[part];
+    if (!defaults) continue;
+    const sent = (request.requestBody as Record<string, Record<string, unknown> | undefined>)[part] ?? {};
+    for (const [field, value] of Object.entries(defaults)) {
+      if (sent[field] === undefined || sent[field] === null) {
+        warnings.push(
+          `${part}.${field} was not returned by videos.list, so it is omitted from this update and YouTube will reset it to ${JSON.stringify(value)}.`
+        );
+      }
+    }
+  }
+  return warnings;
 }
 
 /**
