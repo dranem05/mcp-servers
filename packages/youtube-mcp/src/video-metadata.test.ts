@@ -7,6 +7,8 @@ import {
   assertVideoId,
   buildMetadataUpdate,
   MetadataChanges,
+  omittedFieldResetWarnings,
+  recordingDateForRequest,
   summarizeVideo,
   validateMetadataChanges,
 } from "./video-metadata.js";
@@ -170,7 +172,11 @@ test("guard: title containing >", () => rejects({ title: "arrow -> title" }, /'<
 test("guard: unknown privacyStatus", () =>
   rejects({ privacyStatus: "hidden" as unknown as MetadataChanges["privacyStatus"] }, /privacyStatus must be one of/));
 test("guard: non-numeric categoryId", () => rejects({ categoryId: "People & Blogs" }, /categoryId/));
-test("guard: recordingDate as a bare date", () => rejects({ recordingDate: "2026-01-20" }, /recordingDate/));
+test("guard: recordingDate as a malformed bare date", () => {
+  for (const d of ["2026-1-20", "2026-13-01", "2026-02-30", "20260120", "2026-01-20T"]) {
+    rejects({ recordingDate: d }, /recordingDate/);
+  }
+});
 test("guard: recordingDate without a timezone", () => rejects({ recordingDate: "2026-01-20T09:30:00" }, /recordingDate/));
 test("guard: recordingDate on an impossible day", () => rejects({ recordingDate: "2026-02-30T00:00:00Z" }, /recordingDate/));
 test("guard: recordingDate with an impossible hour", () => rejects({ recordingDate: "2026-01-20T25:00:00Z" }, /recordingDate/));
@@ -182,7 +188,7 @@ test("title limit counts characters, not UTF-16 units: 100 emoji pass, 101 fail"
 });
 
 test("accepted recordingDate forms", () => {
-  for (const d of ["2026-01-20T09:30:00.000Z", "2026-01-20T09:30:00Z", "2026-01-20T09:30Z", "2024-02-29T00:00:00+05:30"]) {
+  for (const d of ["2026-01-20", "2024-02-29", "2026-01-20T09:30:00.000Z", "2026-01-20T09:30:00Z", "2026-01-20T09:30Z", "2024-02-29T00:00:00+05:30"]) {
     assert.doesNotThrow(() => validateMetadataChanges({ recordingDate: d }), d);
   }
 });
@@ -230,4 +236,52 @@ test("summarizeVideo reports the read-back fields and the description length, no
   const scheduled = summarizeVideo(scheduledVideo);
   assert.equal(scheduled.publishAt, "2026-03-01T15:00:00Z");
   assert.ok(!("liveStreamingDetails" in scheduled));
+});
+
+test("a bare recordingDate is sent as midnight UTC; a date-time is sent as given", () => {
+  assert.equal(recordingDateForRequest("2026-01-20"), "2026-01-20T00:00:00Z");
+  assert.equal(recordingDateForRequest("2026-01-20T09:30:00+05:30"), "2026-01-20T09:30:00+05:30");
+  const { requestBody } = buildMetadataUpdate(loadFixture().items[0], { recordingDate: "2026-01-20" });
+  assert.equal(requestBody.recordingDetails!.recordingDate, "2026-01-20T00:00:00Z");
+});
+
+// --- Reset-on-omit warnings ---
+
+test("reset warnings: none when the read returned every reset-on-omit field of the parts sent", () => {
+  const video = loadFixture().items[0];
+  assert.deepEqual(omittedFieldResetWarnings(buildMetadataUpdate(video, { title: "x" })), []);
+  assert.deepEqual(omittedFieldResetWarnings(buildMetadataUpdate(video, { privacyStatus: "public" })), []);
+  assert.deepEqual(omittedFieldResetWarnings(buildMetadataUpdate(video, { recordingDate: "2026-01-20" })), []);
+});
+
+test("reset warnings: snippet sent without defaultAudioLanguage warns it resets to en-US", () => {
+  const video = loadFixture().items[0];
+  delete video.snippet.defaultAudioLanguage;
+  const warnings = omittedFieldResetWarnings(buildMetadataUpdate(video, { title: "x" }));
+  assert.equal(warnings.length, 1);
+  assert.match(warnings[0], /snippet\.defaultAudioLanguage .* reset it to "en-US"/);
+});
+
+test("reset warnings: status sent without embeddable, publicStatsViewable or license warns for each", () => {
+  const video = loadFixture().items[0];
+  delete video.status.embeddable;
+  delete video.status.publicStatsViewable;
+  delete video.status.license;
+  const warnings = omittedFieldResetWarnings(buildMetadataUpdate(video, { privacyStatus: "private" }));
+  assert.equal(warnings.length, 3);
+  assert.match(warnings.join("\n"), /status\.embeddable .* reset it to false/);
+  assert.match(warnings.join("\n"), /status\.publicStatsViewable .* reset it to false/);
+  assert.match(warnings.join("\n"), /status\.license .* reset it to "youtube"/);
+});
+
+test("reset warnings: only parts actually sent are checked", () => {
+  const video = loadFixture().items[0];
+  delete video.status.license;
+  delete video.snippet.defaultAudioLanguage;
+  // A recordingDetails-only change sends neither snippet nor status.
+  assert.deepEqual(omittedFieldResetWarnings(buildMetadataUpdate(video, { recordingDate: "2026-01-20" })), []);
+  // A title change sends snippet only, so the missing license is not reported.
+  const titleOnly = omittedFieldResetWarnings(buildMetadataUpdate(video, { title: "x" }));
+  assert.equal(titleOnly.length, 1);
+  assert.match(titleOnly[0], /defaultAudioLanguage/);
 });

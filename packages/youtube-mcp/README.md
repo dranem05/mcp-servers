@@ -75,10 +75,20 @@ authorized channel does not own are all refused with a specific message.
   (`uploadStatus`, `madeForKids`, and the failure/rejection reasons) are
   left out of the request. It refuses, before calling the API, a title over
   100 characters or containing `<` or `>`, a privacyStatus other than
-  public/unlisted/private, a non-numeric categoryId, a recordingDate that
-  is not an ISO 8601 date-time with a timezone, and moving a video with a
-  scheduled `publishAt` to public or unlisted (that would silently cancel
-  the schedule).
+  public/unlisted/private, a non-numeric categoryId, a malformed
+  recordingDate, and moving a video with a scheduled `publishAt` to public
+  or unlisted (that would silently cancel the schedule).
+  recordingDate takes a date (`2026-01-31`) or an ISO 8601 date-time with a
+  timezone; YouTube stores the date only and drops any time. Any update that
+  sends `recordingDetails` also clears the deprecated recordingDetails
+  location fields.
+- **Reset-on-omit warnings.** If the read lacked a field that
+  `videos.update` resets when omitted (`snippet.defaultAudioLanguage` to
+  `en-US`; `status.embeddable` and `status.publicStatsViewable` to false;
+  `status.license` to `youtube`) in a part being sent, the update still goes
+  ahead, and the result of `youtube_video_update_metadata` or
+  `youtube_video_update_description` carries a `warnings` array naming each
+  field and the value YouTube will set.
 - **`youtube_video_set_thumbnail` checks the file locally first.** The file
   must exist, be a JPEG or PNG by its signature bytes (not its extension),
   and be at most 2 MiB. The API accepts larger files for most videos, but
