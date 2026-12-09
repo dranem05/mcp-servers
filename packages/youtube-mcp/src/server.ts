@@ -13,7 +13,7 @@ import {
   validateMetadataChanges,
 } from "./video-metadata.js";
 import { loadThumbnailFile } from "./thumbnail.js";
-import { removeChatModerator } from "./moderators.js";
+import { assertModeratorId } from "./moderators.js";
 import {
   assertBroadcastId,
   assertChannelId,
@@ -615,37 +615,26 @@ export function createServer(ctx: ServerContext): McpServer {
 
   server.tool(
     "youtube_chat_moderator_remove",
-    "Remove a channel as a live-chat moderator, using a broadcast's live chat to place the request; the inverse of youtube_chat_moderator_add. " +
+    "Remove a live-chat moderator by its moderator ID; the inverse of youtube_chat_moderator_add. " +
+      "Get the ID from the `id` in youtube_chat_moderator_add's result. If it is lost, calling youtube_chat_moderator_add again for the same channel is harmless and returns the same ID. " +
       "Per the API, removal applies to all live chats on the channel that owns the chat. " +
-      "liveChatModerators.delete takes a moderator ID, not a channel ID, so this pages through the chat's moderator list to find the channel first. " +
-      "If the channel is not listed, returns removed:false and deletes nothing. The list covers standard moderators only; a managing moderator is not listed and must be removed in YouTube Studio. " +
-      "Fails before any write when the broadcast has no live chat. " +
+      "There is no resource to check ownership against before the call; the API enforces it. " +
+      "The delete returns success even if the channel is no longer a moderator, so a success result cannot confirm the removal. " +
       "Requires the youtube or youtube.force-ssl OAuth scope.",
     {
-      broadcastId: z.string().describe("Live broadcast ID (the same as the broadcast's video ID) whose chat to use"),
-      channelId: z.string().describe('Channel ID of the moderator to remove: 24 characters starting with "UC", not a @handle'),
+      moderatorId: z.string().describe("The `id` returned by youtube_chat_moderator_add (URL-safe base64), not a channel ID or @handle"),
     },
-    async ({ broadcastId, channelId }) => {
+    async ({ moderatorId }) => {
       try {
-        assertBroadcastId(broadcastId);
-        assertChannelId(channelId);
-        // delete accepts youtube or force-ssl; list also accepts
-        // youtube.readonly, so the delete's scopes are the binding ones.
+        assertModeratorId(moderatorId);
         assertScope(ctx.getScopes(), [SCOPE_YOUTUBE, SCOPE_FORCE_SSL], "Removing a live chat moderator");
 
-        const broadcast = await fetchBroadcast(broadcastId, ["snippet", "status"]);
-        await assertOwnedBy(broadcast.snippet?.channelId, "Broadcast", broadcastId);
-        const liveChatId = liveChatIdOf(broadcast);
-
-        const result = await removeChatModerator(
-          {
-            list: (params) => dataApi().liveChatModerators.list(params),
-            delete: (params) => dataApi().liveChatModerators.delete(params),
-          },
-          liveChatId,
-          channelId
-        );
-        return textResult(result);
+        await dataApi().liveChatModerators.delete({ id: moderatorId });
+        return textResult({
+          moderatorId,
+          deleteAccepted: true,
+          note: "The API accepted the delete. It also accepts a delete for a channel that is no longer a moderator, so this does not confirm the removal.",
+        });
       } catch (e) {
         return errorResult(e);
       }

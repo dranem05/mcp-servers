@@ -21,7 +21,7 @@ comments, video metadata, thumbnails, and live broadcasts.
 | `youtube_video_set_thumbnail` | Upload a local JPEG or PNG (up to 2 MiB) as a video's custom thumbnail. Write tool. |
 | `youtube_broadcast_update` | Set a live broadcast's latency preference (normal, low, ultraLow) before it starts. Write tool. |
 | `youtube_chat_moderator_add` | Make a channel a live-chat moderator via a broadcast's chat. Write tool. |
-| `youtube_chat_moderator_remove` | Remove a channel as a live-chat moderator via a broadcast's chat. Write tool. |
+| `youtube_chat_moderator_remove` | Remove a live-chat moderator by the moderator ID that `youtube_chat_moderator_add` returned. Write tool. |
 
 ### Write tools
 
@@ -44,7 +44,7 @@ itself, rejecting a write to a resource the channel does not own.
 | `youtube_video_set_thumbnail` | `thumbnails.set` (media upload) | n/a | `youtube`, `youtube.force-ssl`, `youtubepartner`, `youtube.upload` |
 | `youtube_broadcast_update` | `liveBroadcasts.update` | `contentDetails` | `youtube`, `youtube.force-ssl` |
 | `youtube_chat_moderator_add` | `liveChatModerators.insert` | `snippet` | `youtube`, `youtube.force-ssl` |
-| `youtube_chat_moderator_remove` | `liveChatModerators.list`, then `liveChatModerators.delete` | n/a (delete takes a moderator ID) | `youtube`, `youtube.force-ssl` |
+| `youtube_chat_moderator_remove` | `liveChatModerators.delete` | n/a (delete takes a moderator ID) | `youtube`, `youtube.force-ssl` |
 
 - **No pin tool, on purpose.** The Data API has no endpoint to pin a
   comment (`comments.setModerationStatus` is comment moderation, a
@@ -121,15 +121,18 @@ itself, rejecting a write to a resource the channel does not own.
   when the broadcast has no live chat (chat disabled, or the broadcast has
   completed). The new moderator is identified by channel ID (`UC...`); a
   `@handle` is refused.
-- **`youtube_chat_moderator_remove` looks the moderator up first.**
-  `liveChatModerators.delete` takes a moderator resource ID, not a channel
-  ID, so the tool pages through `liveChatModerators.list` for the
-  broadcast's chat (50 per page, following `nextPageToken`) to find the
-  channel, then deletes by that ID. If the channel is not listed it returns
-  `removed: false` and makes no delete call. The list returns standard
-  moderators only; a managing moderator does not appear and has to be
-  removed in YouTube Studio. Like adding, removal applies to every live
-  chat on the channel.
+- **`youtube_chat_moderator_remove` deletes by moderator ID.** It takes
+  the `id` from `youtube_chat_moderator_add`'s result and calls
+  `liveChatModerators.delete` with it. If the ID is lost, calling
+  `youtube_chat_moderator_add` again for the same channel is harmless and
+  returns the same ID. The tool does not look the moderator up by channel:
+  `liveChatModerators.list` can return no moderators for a chat even right
+  after an insert succeeded, so a lookup cannot be relied on. The ID's
+  format is checked locally; there is no resource to check ownership
+  against first, so the API enforces it. The delete succeeds even when the
+  channel is no longer a moderator, so a success result does not confirm
+  the removal. Like adding, removal applies to every live chat on the
+  channel.
 - **Not available through the API, so no tools:** pinning a comment (see
   above), the live chat replay setting, and turning on automatic captions.
   Neither the `video` nor the `liveBroadcast` resource has a property for
