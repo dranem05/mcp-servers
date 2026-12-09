@@ -27,6 +27,11 @@ const fixture = loadFixture();
 const liveVideo = fixture.items[0];
 const scheduledVideo = fixture.items[1];
 
+// A video whose recordingDetails still carries the deprecated location
+// fields from before YouTube retired them. Made-up ids and place.
+const legacyLocationPath = join(here, "..", "src", "__fixtures__", "videos-list-legacy-location-response.json");
+const loadLegacyLocationVideo = () => JSON.parse(readFileSync(legacyLocationPath, "utf-8")).items[0];
+
 const STATUS_OUTPUT_ONLY = ["uploadStatus", "failureReason", "rejectionReason", "madeForKids"];
 
 // What the request actually puts on the wire: the body is JSON-serialized,
@@ -129,7 +134,17 @@ test("recordingDate-only change sends only recordingDetails", () => {
   const { part, requestBody } = wire(buildMetadataUpdate(original, { recordingDate: "2026-01-20T09:30:00.000Z" }));
   assert.deepEqual(part, ["recordingDetails"]);
   assert.deepEqual(Object.keys(requestBody).sort(), ["id", "recordingDetails"]);
-  assert.deepEqual(requestBody.recordingDetails, { recordingDate: "2026-01-20T09:30:00.000Z" });
+  assert.deepEqual(requestBody.recordingDetails, { recordingDate: "2026-01-20T00:00:00Z" });
+});
+
+test("deprecated location fields on the read are not re-sent; recordingDate is", () => {
+  const original = loadLegacyLocationVideo();
+  assert.ok("location" in original.recordingDetails, "fixture precondition: location present");
+  assert.ok("locationDescription" in original.recordingDetails, "fixture precondition: locationDescription present");
+  const { part, requestBody } = wire(buildMetadataUpdate(original, { recordingDate: "2026-01-20" }));
+  assert.deepEqual(part, ["recordingDetails"]);
+  assert.deepEqual(requestBody.recordingDetails, { recordingDate: "2026-01-20T00:00:00Z" });
+  assert.ok("location" in original.recordingDetails, "the read object is not mutated");
 });
 
 test("recordingDate on a video with no recordingDetails builds the part from scratch", () => {
@@ -137,7 +152,7 @@ test("recordingDate on a video with no recordingDetails builds the part from scr
   assert.ok(!("recordingDetails" in original), "fixture precondition: no recordingDetails");
   const { part, requestBody } = buildMetadataUpdate(original, { recordingDate: "2026-01-20T09:30:00Z" });
   assert.deepEqual(part, ["recordingDetails"]);
-  assert.deepEqual(requestBody.recordingDetails, { recordingDate: "2026-01-20T09:30:00Z" });
+  assert.deepEqual(requestBody.recordingDetails, { recordingDate: "2026-01-20T00:00:00Z" });
 });
 
 test("changes spanning two parts send exactly those two, each otherwise verbatim", () => {
@@ -180,6 +195,11 @@ test("guard: recordingDate as a malformed bare date", () => {
 test("guard: recordingDate without a timezone", () => rejects({ recordingDate: "2026-01-20T09:30:00" }, /recordingDate/));
 test("guard: recordingDate on an impossible day", () => rejects({ recordingDate: "2026-02-30T00:00:00Z" }, /recordingDate/));
 test("guard: recordingDate with an impossible hour", () => rejects({ recordingDate: "2026-01-20T25:00:00Z" }, /recordingDate/));
+test("guard: recordingDate with an out-of-range offset", () => {
+  for (const d of ["2026-01-20T09:30:00+15:00", "2026-01-20T09:30:00-15:00", "2026-01-20T09:30:00+05:60", "2026-01-20T09:30:00+99:00"]) {
+    rejects({ recordingDate: d }, /recordingDate/);
+  }
+});
 test("guard: recordingDate free text", () => rejects({ recordingDate: "last Tuesday" }, /recordingDate/));
 
 test("title limit counts characters, not UTF-16 units: 100 emoji pass, 101 fail", () => {
@@ -188,7 +208,7 @@ test("title limit counts characters, not UTF-16 units: 100 emoji pass, 101 fail"
 });
 
 test("accepted recordingDate forms", () => {
-  for (const d of ["2026-01-20", "2024-02-29", "2026-01-20T09:30:00.000Z", "2026-01-20T09:30:00Z", "2026-01-20T09:30Z", "2024-02-29T00:00:00+05:30"]) {
+  for (const d of ["2026-01-20", "2024-02-29", "2026-01-20T09:30:00.000Z", "2026-01-20T09:30:00Z", "2026-01-20T09:30Z", "2024-02-29T00:00:00+05:30", "2026-01-20T09:30:00+14:00", "2026-01-20T09:30:00-12:00", "2026-01-20T09:30:00+05:45"]) {
     assert.doesNotThrow(() => validateMetadataChanges({ recordingDate: d }), d);
   }
 });
@@ -238,9 +258,15 @@ test("summarizeVideo reports the read-back fields and the description length, no
   assert.ok(!("liveStreamingDetails" in scheduled));
 });
 
-test("a bare recordingDate is sent as midnight UTC; a date-time is sent as given", () => {
+test("recordingDate is sent as the calendar date written, at midnight UTC, whatever the time and offset", () => {
   assert.equal(recordingDateForRequest("2026-01-20"), "2026-01-20T00:00:00Z");
-  assert.equal(recordingDateForRequest("2026-01-20T09:30:00+05:30"), "2026-01-20T09:30:00+05:30");
+  assert.equal(recordingDateForRequest("2026-01-20T09:30:00+05:30"), "2026-01-20T00:00:00Z");
+  // 21:00 at -05:00 is the next day in UTC; the date written must win.
+  assert.equal(recordingDateForRequest("2026-01-31T21:00:00-05:00"), "2026-01-31T00:00:00Z");
+  // 01:00 at +09:00 is the previous day in UTC.
+  assert.equal(recordingDateForRequest("2026-02-01T01:00:00+09:00"), "2026-02-01T00:00:00Z");
+  const shifted = buildMetadataUpdate(loadFixture().items[0], { recordingDate: "2026-01-31T21:00:00-05:00" });
+  assert.equal(shifted.requestBody.recordingDetails!.recordingDate, "2026-01-31T00:00:00Z");
   const { requestBody } = buildMetadataUpdate(loadFixture().items[0], { recordingDate: "2026-01-20" });
   assert.equal(requestBody.recordingDetails!.recordingDate, "2026-01-20T00:00:00Z");
 });

@@ -1,9 +1,9 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { Readable } from "node:stream";
 import { google } from "googleapis";
 import { z } from "zod";
 import { YouTubeAuth } from "./auth.js";
 import { buildUpdatedSnippet, MAX_DESCRIPTION_LENGTH } from "./video-snippet.js";
-import { createReadStream } from "node:fs";
 import {
   assertVideoId,
   buildMetadataUpdate,
@@ -12,7 +12,7 @@ import {
   summarizeVideo,
   validateMetadataChanges,
 } from "./video-metadata.js";
-import { checkThumbnailFile } from "./thumbnail.js";
+import { loadThumbnailFile } from "./thumbnail.js";
 import { removeChatModerator } from "./moderators.js";
 import {
   assertBroadcastId,
@@ -450,7 +450,7 @@ export function createServer(ctx: ServerContext): McpServer {
     "youtube_video_update_metadata",
     "Change one or more of a video's title, privacyStatus, categoryId, selfDeclaredMadeForKids, or recordingDate, leaving everything else as it is. " +
       "videos.update replaces each part it is sent whole, so this reads the video first and re-sends every other field of each touched part unchanged; parts with no change are not sent. " +
-      "recordingDate takes a date (YYYY-MM-DD) or an ISO 8601 date-time with a timezone; YouTube stores the date only and drops any time. Any update that sends recordingDetails also clears the deprecated recordingDetails location fields, which YouTube no longer accepts. " +
+      "recordingDate takes a date (YYYY-MM-DD) or an ISO 8601 date-time with a timezone; YouTube stores the date only, and the date is taken as written (the time and offset are ignored, so 2026-01-31T21:00:00-05:00 stores 2026-01-31). Any update that sends recordingDetails also clears the deprecated recordingDetails location fields, which YouTube no longer accepts. " +
       "When the read lacked a field YouTube resets on omission (snippet.defaultAudioLanguage to en-US; status.embeddable and status.publicStatsViewable to false; status.license to youtube) in a part being sent, the update still goes ahead and the result's `warnings` names each reset. " +
       "Rejects, before calling the API: no fields passed, a title over 100 characters or containing < or >, an unknown privacyStatus, a non-numeric categoryId, a malformed recordingDate, videos the authorized channel does not own, and moving a scheduled (publishAt) video to public or unlisted. " +
       "Requires a write-capable OAuth scope (youtube, youtube.force-ssl, or youtubepartner).",
@@ -463,7 +463,7 @@ export function createServer(ctx: ServerContext): McpServer {
       recordingDate: z
         .string()
         .optional()
-        .describe("Date (2026-01-31) or ISO 8601 date-time with timezone; YouTube keeps the date only"),
+        .describe("Date (2026-01-31) or ISO 8601 date-time with timezone; only the date as written is stored"),
     },
     async ({ videoId, title, privacyStatus, categoryId, selfDeclaredMadeForKids, recordingDate }) => {
       try {
@@ -503,17 +503,17 @@ export function createServer(ctx: ServerContext): McpServer {
   server.tool(
     "youtube_video_set_thumbnail",
     "Upload a local JPEG or PNG as a video's custom thumbnail. " +
-      "Rejects, before calling the API: a missing file, a file that is not a JPEG or PNG (by its signature bytes, not its extension), a file over 2 MiB, and videos the authorized channel does not own. " +
+      "Rejects, before calling the API: a relative path, a missing file, a file that is not a JPEG or PNG (by its signature bytes, not its extension), a file over 2 MiB, and videos the authorized channel does not own. " +
       "Custom thumbnails need a channel that YouTube allows to use them; otherwise the API returns 403. " +
       "Requires a write-capable OAuth scope (youtube, youtube.force-ssl, youtubepartner, or youtube.upload).",
     {
       videoId: z.string().describe("Target video ID"),
-      filePath: z.string().describe("Absolute path to a local .jpg/.jpeg or .png file, at most 2 MiB"),
+      filePath: z.string().describe("Absolute path to a local JPEG or PNG file, at most 2 MiB"),
     },
     async ({ videoId, filePath }) => {
       try {
         assertVideoId("videoId", videoId);
-        const file = checkThumbnailFile(filePath);
+        const file = loadThumbnailFile(filePath);
         assertScope(
           ctx.getScopes(),
           [SCOPE_YOUTUBE, SCOPE_FORCE_SSL, SCOPE_YOUTUBE_PARTNER, SCOPE_YOUTUBE_UPLOAD],
@@ -525,7 +525,8 @@ export function createServer(ctx: ServerContext): McpServer {
 
         const res = await dataApi().thumbnails.set({
           videoId,
-          media: { mimeType: file.mimeType, body: createReadStream(filePath) },
+          // Upload the exact bytes that were checked, not a fresh read.
+          media: { mimeType: file.mimeType, body: Readable.from(file.data) },
         });
 
         return textResult({
