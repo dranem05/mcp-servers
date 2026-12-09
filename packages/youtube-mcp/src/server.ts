@@ -3,6 +3,23 @@ import { google } from "googleapis";
 import { z } from "zod";
 import { YouTubeAuth } from "./auth.js";
 import { buildUpdatedSnippet, MAX_DESCRIPTION_LENGTH } from "./video-snippet.js";
+import { createReadStream } from "node:fs";
+import {
+  assertVideoId,
+  buildMetadataUpdate,
+  PRIVACY_STATUSES,
+  summarizeVideo,
+  validateMetadataChanges,
+} from "./video-metadata.js";
+import { checkThumbnailFile } from "./thumbnail.js";
+import {
+  assertBroadcastId,
+  assertChannelId,
+  assertLatencyPreference,
+  buildLatencyUpdate,
+  LATENCY_PREFERENCES,
+  liveChatIdOf,
+} from "./broadcast.js";
 
 export interface ServerContext {
   getAuth: () => YouTubeAuth;
@@ -43,12 +60,16 @@ function mondayOf(dateStr: string): string {
   return addDays(dateStr, -((dow(dateStr) + 6) % 7));
 }
 
-// OAuth scopes for the write tools. `comments.insert`/`comments.update`
-// accept exactly one scope (force-ssl); `videos.update` accepts any of the
-// three "youtube" family scopes. See each tool's assertScope() call.
+// OAuth scopes for the write tools, per each method's documented scope
+// list. `comments.insert`/`comments.update` accept exactly one scope
+// (force-ssl); `videos.update` accepts youtube, youtubepartner or force-ssl;
+// `thumbnails.set` also accepts youtube.upload; `liveBroadcasts.update` and
+// `liveChatModerators.insert` accept youtube or force-ssl. See each tool's
+// assertScope() call.
 const SCOPE_FORCE_SSL = "https://www.googleapis.com/auth/youtube.force-ssl";
 const SCOPE_YOUTUBE = "https://www.googleapis.com/auth/youtube";
 const SCOPE_YOUTUBE_PARTNER = "https://www.googleapis.com/auth/youtubepartner";
+const SCOPE_YOUTUBE_UPLOAD = "https://www.googleapis.com/auth/youtube.upload";
 
 // Fails fast with an actionable message when the current credentials lack
 // a required scope, instead of letting the API return an opaque 403 after
@@ -88,6 +109,40 @@ export function createServer(ctx: ServerContext): McpServer {
   async function getOwnChannelId(): Promise<string | undefined> {
     const res = await dataApi().channels.list({ mine: true, part: ["id"] });
     return res.data.items?.[0]?.id ?? undefined;
+  }
+
+  // Refuses a write to a video or broadcast published by a channel other
+  // than the authorized one, with the same semantics as the check in
+  // youtube_video_update_description.
+  async function assertOwnedBy(resourceChannelId: string | null | undefined, kind: string, id: string): Promise<void> {
+    const ownChannelId = await getOwnChannelId();
+    if (ownChannelId && resourceChannelId && resourceChannelId !== ownChannelId) {
+      throw new Error(
+        `${kind} ${id} belongs to channel ${resourceChannelId}, not the authorized channel (${ownChannelId}). Refusing to update a ${kind.toLowerCase()} this credential does not own.`
+      );
+    }
+  }
+
+  async function fetchVideo(videoId: string, part: string[]) {
+    const res = await dataApi().videos.list({ part, id: [videoId] });
+    const video = res.data.items?.[0];
+    if (!video) {
+      throw new Error(
+        `videos.list returned nothing for id ${videoId}: the video does not exist, is not visible to this credential, or the ID is wrong.`
+      );
+    }
+    return video;
+  }
+
+  async function fetchBroadcast(broadcastId: string, part: string[]) {
+    const res = await dataApi().liveBroadcasts.list({ part, id: [broadcastId] });
+    const broadcast = res.data.items?.[0];
+    if (!broadcast) {
+      throw new Error(
+        `liveBroadcasts.list returned nothing for id ${broadcastId}: it is not a live broadcast, does not belong to the authorized channel, or the ID is wrong.`
+      );
+    }
+    return broadcast;
   }
 
   server.tool(
@@ -358,6 +413,192 @@ export function createServer(ctx: ServerContext): McpServer {
               }
             : {}),
         });
+      } catch (e) {
+        return errorResult(e);
+      }
+    }
+  );
+
+  server.tool(
+    "youtube_video_get",
+    "Read a video's current metadata: title, description length, categoryId, privacyStatus, publishAt, made-for-kids flags, recordingDate, channelId, and (for live or scheduled streams) liveStreamingDetails including activeLiveChatId. " +
+      "Read-only. Use it to verify any video write by reading the result back.",
+    {
+      videoId: z.string().describe("Target video ID"),
+    },
+    async ({ videoId }) => {
+      try {
+        assertVideoId("videoId", videoId);
+        const video = await fetchVideo(videoId, [
+          "snippet",
+          "status",
+          "recordingDetails",
+          "liveStreamingDetails",
+          "contentDetails",
+        ]);
+        return textResult(summarizeVideo(video));
+      } catch (e) {
+        return errorResult(e);
+      }
+    }
+  );
+
+  server.tool(
+    "youtube_video_update_metadata",
+    "Change one or more of a video's title, privacyStatus, categoryId, selfDeclaredMadeForKids, or recordingDate, leaving everything else as it is. " +
+      "videos.update replaces each part it is sent whole, so this reads the video first and re-sends every other field of each touched part unchanged; parts with no change are not sent. " +
+      "Rejects, before calling the API: no fields passed, a title over 100 characters or containing < or >, an unknown privacyStatus, a non-numeric categoryId, a recordingDate that is not an ISO 8601 date-time with a timezone, videos the authorized channel does not own, and moving a scheduled (publishAt) video to public or unlisted. " +
+      "Requires a write-capable OAuth scope (youtube, youtube.force-ssl, or youtubepartner).",
+    {
+      videoId: z.string().describe("Target video ID"),
+      title: z.string().optional().describe("New title, 1-100 characters, no < or >"),
+      privacyStatus: z.enum(PRIVACY_STATUSES).optional().describe("public, unlisted, or private"),
+      categoryId: z.string().optional().describe('Numeric YouTube video category ID, e.g. "22"'),
+      selfDeclaredMadeForKids: z.boolean().optional().describe("Whether the channel declares the video made for kids"),
+      recordingDate: z
+        .string()
+        .optional()
+        .describe("ISO 8601 date-time with timezone, e.g. 2026-01-31T00:00:00.000Z"),
+    },
+    async ({ videoId, title, privacyStatus, categoryId, selfDeclaredMadeForKids, recordingDate }) => {
+      try {
+        assertVideoId("videoId", videoId);
+        const changes = { title, privacyStatus, categoryId, selfDeclaredMadeForKids, recordingDate };
+        validateMetadataChanges(changes);
+        assertScope(
+          ctx.getScopes(),
+          [SCOPE_YOUTUBE, SCOPE_FORCE_SSL, SCOPE_YOUTUBE_PARTNER],
+          "Updating video metadata"
+        );
+
+        const video = await fetchVideo(videoId, ["snippet", "status", "recordingDetails"]);
+        await assertOwnedBy(video.snippet?.channelId, "Video", videoId);
+
+        const request = buildMetadataUpdate(video, changes);
+        const res = await dataApi().videos.update(request);
+
+        return textResult({
+          videoId: res.data.id,
+          partsSent: request.part,
+          title: res.data.snippet?.title,
+          categoryId: res.data.snippet?.categoryId,
+          privacyStatus: res.data.status?.privacyStatus,
+          publishAt: res.data.status?.publishAt,
+          selfDeclaredMadeForKids: res.data.status?.selfDeclaredMadeForKids,
+          recordingDate: res.data.recordingDetails?.recordingDate,
+        });
+      } catch (e) {
+        return errorResult(e);
+      }
+    }
+  );
+
+  server.tool(
+    "youtube_video_set_thumbnail",
+    "Upload a local JPEG or PNG as a video's custom thumbnail. " +
+      "Rejects, before calling the API: a missing file, a file that is not a JPEG or PNG (by its signature bytes, not its extension), a file over 2 MiB, and videos the authorized channel does not own. " +
+      "Custom thumbnails need a channel that YouTube allows to use them; otherwise the API returns 403. " +
+      "Requires a write-capable OAuth scope (youtube, youtube.force-ssl, youtubepartner, or youtube.upload).",
+    {
+      videoId: z.string().describe("Target video ID"),
+      filePath: z.string().describe("Absolute path to a local .jpg/.jpeg or .png file, at most 2 MiB"),
+    },
+    async ({ videoId, filePath }) => {
+      try {
+        assertVideoId("videoId", videoId);
+        const file = checkThumbnailFile(filePath);
+        assertScope(
+          ctx.getScopes(),
+          [SCOPE_YOUTUBE, SCOPE_FORCE_SSL, SCOPE_YOUTUBE_PARTNER, SCOPE_YOUTUBE_UPLOAD],
+          "Setting a video thumbnail"
+        );
+
+        const video = await fetchVideo(videoId, ["snippet"]);
+        await assertOwnedBy(video.snippet?.channelId, "Video", videoId);
+
+        const res = await dataApi().thumbnails.set({
+          videoId,
+          media: { mimeType: file.mimeType, body: createReadStream(filePath) },
+        });
+
+        return textResult({
+          videoId,
+          uploadedBytes: file.sizeBytes,
+          mimeType: file.mimeType,
+          thumbnails: res.data.items?.[0],
+        });
+      } catch (e) {
+        return errorResult(e);
+      }
+    }
+  );
+
+  server.tool(
+    "youtube_broadcast_update",
+    "Set a live broadcast's latency preference (normal, low, or ultraLow), leaving its other contentDetails settings as they are. " +
+      "A broadcast's ID is the same as its video's ID. " +
+      "Reads the broadcast first and re-sends the rest of contentDetails unchanged, since the API requires the monitor-stream settings on every update and turns captions off if they are omitted. " +
+      "Rejects, before calling the API: an unknown latency value, a broadcast already testing, live, or complete (YouTube locks latency once testing starts), low or ultraLow on a broadcast with a nonzero stream delay, ultraLow on a broadcast with closed captions, and broadcasts the authorized channel does not own. " +
+      "Requires the youtube or youtube.force-ssl OAuth scope.",
+    {
+      broadcastId: z.string().describe("Live broadcast ID (the same as the broadcast's video ID)"),
+      latencyPreference: z.enum(LATENCY_PREFERENCES).describe("normal, low, or ultraLow"),
+    },
+    async ({ broadcastId, latencyPreference }) => {
+      try {
+        assertBroadcastId(broadcastId);
+        assertLatencyPreference(latencyPreference);
+        assertScope(ctx.getScopes(), [SCOPE_YOUTUBE, SCOPE_FORCE_SSL], "Updating a live broadcast");
+
+        const broadcast = await fetchBroadcast(broadcastId, ["snippet", "contentDetails", "status"]);
+        await assertOwnedBy(broadcast.snippet?.channelId, "Broadcast", broadcastId);
+
+        if (broadcast.contentDetails?.latencyPreference === latencyPreference) {
+          return textResult({ broadcastId, latencyPreference, changed: false });
+        }
+
+        const request = buildLatencyUpdate(broadcast, latencyPreference);
+        const res = await dataApi().liveBroadcasts.update(request);
+
+        return textResult({
+          broadcastId: res.data.id,
+          changed: true,
+          latencyPreference: res.data.contentDetails?.latencyPreference,
+          previousLatencyPreference: broadcast.contentDetails?.latencyPreference,
+        });
+      } catch (e) {
+        return errorResult(e);
+      }
+    }
+  );
+
+  server.tool(
+    "youtube_chat_moderator_add",
+    "Make a channel a live-chat moderator, using a broadcast's live chat to place the request. " +
+      "Per the API, the moderator role applies to all live chats on the channel that owns the chat, not only this broadcast. " +
+      "Adding a channel that is already a moderator succeeds and returns the existing moderator. " +
+      "Fails before the insert when the broadcast has no live chat (chat disabled, or the broadcast has completed). " +
+      "Requires the youtube or youtube.force-ssl OAuth scope.",
+    {
+      broadcastId: z.string().describe("Live broadcast ID (the same as the broadcast's video ID) whose chat to use"),
+      channelId: z.string().describe('Channel ID of the new moderator: 24 characters starting with "UC", not a @handle'),
+    },
+    async ({ broadcastId, channelId }) => {
+      try {
+        assertBroadcastId(broadcastId);
+        assertChannelId(channelId);
+        assertScope(ctx.getScopes(), [SCOPE_YOUTUBE, SCOPE_FORCE_SSL], "Adding a live chat moderator");
+
+        const broadcast = await fetchBroadcast(broadcastId, ["snippet", "status"]);
+        await assertOwnedBy(broadcast.snippet?.channelId, "Broadcast", broadcastId);
+        const liveChatId = liveChatIdOf(broadcast);
+
+        const res = await dataApi().liveChatModerators.insert({
+          part: ["snippet"],
+          requestBody: { snippet: { liveChatId, moderatorDetails: { channelId } } },
+        });
+
+        return textResult(res.data);
       } catch (e) {
         return errorResult(e);
       }

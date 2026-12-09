@@ -32,7 +32,7 @@ export function loadAuth(slug: string, tokenDir: string): LoadedCredentials {
     raw = readFileSync(credPath, "utf-8");
   } catch {
     throw new Error(
-      `Credentials file not found: ${credPath}\nCreate it per the "Authentication" section of the youtube-mcp README (OAuth client + refresh token with at least the youtube.readonly and yt-analytics.readonly scopes; add youtube.force-ssl too if you want the comment/description write tools to work).`
+      `Credentials file not found: ${credPath}\nCreate it per the "Authentication" section of the youtube-mcp README (OAuth client + refresh token with at least the youtube.readonly and yt-analytics.readonly scopes; add youtube.force-ssl too if you want the write tools to work).`
     );
   }
 

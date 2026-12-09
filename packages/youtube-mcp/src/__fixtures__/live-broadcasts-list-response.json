@@ -1,0 +1,123 @@
+{
+  "kind": "youtube#liveBroadcastListResponse",
+  "etag": "PLACEHOLDER_ETAG",
+  "pageInfo": { "totalResults": 4, "resultsPerPage": 5 },
+  "items": [
+    {
+      "kind": "youtube#liveBroadcast",
+      "etag": "PLACEHOLDER_ITEM_ETAG_READY",
+      "id": "CCCCCCCCCC3",
+      "snippet": {
+        "publishedAt": "2026-01-03T00:00:00Z",
+        "channelId": "UCaaaaaaaaaaaaaaaaaaaaaa",
+        "title": "Placeholder Ready Broadcast",
+        "description": "Placeholder broadcast description.",
+        "scheduledStartTime": "2026-02-01T18:00:00Z",
+        "isDefaultBroadcast": false,
+        "liveChatId": "PLACEHOLDER_LIVE_CHAT_ID_READY"
+      },
+      "status": {
+        "lifeCycleStatus": "ready",
+        "privacyStatus": "unlisted",
+        "recordingStatus": "notRecording",
+        "madeForKids": false,
+        "selfDeclaredMadeForKids": false
+      },
+      "contentDetails": {
+        "boundStreamId": "PLACEHOLDER_STREAM_ID",
+        "boundStreamLastUpdateTimeMs": "2026-01-03T00:00:00Z",
+        "monitorStream": {
+          "enableMonitorStream": true,
+          "broadcastStreamDelayMs": 0,
+          "embedHtml": "<iframe width=\"425\" height=\"344\" src=\"https://www.youtube.com/embed/CCCCCCCCCC3?autoplay=1&livemonitor=1\" frameborder=\"0\" allowfullscreen></iframe>"
+        },
+        "enableEmbed": false,
+        "enableDvr": false,
+        "enableContentEncryption": false,
+        "startWithSlate": false,
+        "recordFromStart": true,
+        "enableClosedCaptions": false,
+        "closedCaptionsType": "closedCaptionsDisabled",
+        "projection": "rectangular",
+        "enableLowLatency": false,
+        "latencyPreference": "normal",
+        "enableAutoStart": true,
+        "enableAutoStop": false
+      }
+    },
+    {
+      "kind": "youtube#liveBroadcast",
+      "etag": "PLACEHOLDER_ITEM_ETAG_LIVE",
+      "id": "DDDDDDDDDD4",
+      "snippet": {
+        "publishedAt": "2026-01-04T00:00:00Z",
+        "channelId": "UCaaaaaaaaaaaaaaaaaaaaaa",
+        "title": "Placeholder Live Broadcast",
+        "scheduledStartTime": "2026-01-04T18:00:00Z",
+        "actualStartTime": "2026-01-04T18:01:00Z",
+        "liveChatId": "PLACEHOLDER_LIVE_CHAT_ID_LIVE"
+      },
+      "status": { "lifeCycleStatus": "live", "privacyStatus": "public" },
+      "contentDetails": {
+        "monitorStream": { "enableMonitorStream": false },
+        "enableEmbed": true,
+        "enableDvr": true,
+        "recordFromStart": true,
+        "closedCaptionsType": "closedCaptionsDisabled",
+        "projection": "rectangular",
+        "latencyPreference": "normal",
+        "enableAutoStart": false,
+        "enableAutoStop": false
+      }
+    },
+    {
+      "kind": "youtube#liveBroadcast",
+      "etag": "PLACEHOLDER_ITEM_ETAG_CAPTIONED",
+      "id": "EEEEEEEEEE5",
+      "snippet": {
+        "publishedAt": "2026-01-05T00:00:00Z",
+        "channelId": "UCaaaaaaaaaaaaaaaaaaaaaa",
+        "title": "Placeholder Captioned Broadcast With Delay",
+        "scheduledStartTime": "2026-02-05T18:00:00Z",
+        "liveChatId": "PLACEHOLDER_LIVE_CHAT_ID_CAPTIONED"
+      },
+      "status": { "lifeCycleStatus": "created", "privacyStatus": "private" },
+      "contentDetails": {
+        "monitorStream": { "enableMonitorStream": true, "broadcastStreamDelayMs": 30000 },
+        "enableEmbed": true,
+        "enableDvr": true,
+        "recordFromStart": true,
+        "closedCaptionsType": "closedCaptionsEmbedded",
+        "projection": "rectangular",
+        "latencyPreference": "normal",
+        "enableAutoStart": false,
+        "enableAutoStop": true
+      }
+    },
+    {
+      "kind": "youtube#liveBroadcast",
+      "etag": "PLACEHOLDER_ITEM_ETAG_COMPLETE",
+      "id": "FFFFFFFFFF6",
+      "snippet": {
+        "publishedAt": "2026-01-06T00:00:00Z",
+        "channelId": "UCaaaaaaaaaaaaaaaaaaaaaa",
+        "title": "Placeholder Completed Broadcast",
+        "scheduledStartTime": "2026-01-06T18:00:00Z",
+        "actualStartTime": "2026-01-06T18:00:30Z",
+        "actualEndTime": "2026-01-06T19:00:00Z"
+      },
+      "status": { "lifeCycleStatus": "complete", "privacyStatus": "public" },
+      "contentDetails": {
+        "monitorStream": { "enableMonitorStream": false },
+        "enableEmbed": true,
+        "enableDvr": true,
+        "recordFromStart": true,
+        "closedCaptionsType": "closedCaptionsDisabled",
+        "projection": "rectangular",
+        "latencyPreference": "low",
+        "enableAutoStart": false,
+        "enableAutoStop": false
+      }
+    }
+  ]
+}

@@ -1,0 +1,97 @@
+{
+  "kind": "youtube#videoListResponse",
+  "etag": "PLACEHOLDER_ETAG",
+  "items": [
+    {
+      "kind": "youtube#video",
+      "etag": "PLACEHOLDER_ITEM_ETAG_A",
+      "id": "AAAAAAAAAA1",
+      "snippet": {
+        "publishedAt": "2026-01-01T00:00:00Z",
+        "channelId": "UCaaaaaaaaaaaaaaaaaaaaaa",
+        "title": "Placeholder Stream Title",
+        "description": "Line one with a zero​width space and trailing spaces   \n Indented with a no-break space.\n→ https://example.com/placeholder‍\nשלום ‏mixed direction‎ text, é combining, 🎙️ emoji\n\n00:00 Intro  \n12:34 Second chapter\t\n",
+        "thumbnails": {
+          "default": { "url": "https://i.ytimg.com/vi/AAAAAAAAAA1/default.jpg", "width": 120, "height": 90 },
+          "high": { "url": "https://i.ytimg.com/vi/AAAAAAAAAA1/hqdefault.jpg", "width": 480, "height": 360 }
+        },
+        "tags": ["placeholder tag one", "placeholder  tag  with  double  spaces", "tag​with zero-width"],
+        "channelTitle": "Placeholder Channel",
+        "categoryId": "27",
+        "liveBroadcastContent": "upcoming",
+        "defaultLanguage": "en",
+        "localized": {
+          "title": "Placeholder Stream Title",
+          "description": "Line one with a zero​width space and trailing spaces   \n"
+        },
+        "defaultAudioLanguage": "en-US"
+      },
+      "status": {
+        "uploadStatus": "uploaded",
+        "privacyStatus": "unlisted",
+        "license": "creativeCommon",
+        "embeddable": false,
+        "publicStatsViewable": false,
+        "madeForKids": false,
+        "selfDeclaredMadeForKids": false
+      },
+      "recordingDetails": {
+        "recordingDate": "2026-01-15T00:00:00Z"
+      },
+      "liveStreamingDetails": {
+        "scheduledStartTime": "2026-02-01T18:00:00Z",
+        "activeLiveChatId": "PLACEHOLDER_LIVE_CHAT_ID_A"
+      },
+      "contentDetails": {
+        "duration": "P0D",
+        "dimension": "2d",
+        "definition": "sd",
+        "caption": "false",
+        "licensedContent": false,
+        "projection": "rectangular",
+        "hasCustomThumbnail": false
+      }
+    },
+    {
+      "kind": "youtube#video",
+      "etag": "PLACEHOLDER_ITEM_ETAG_B",
+      "id": "BBBBBBBBBB2",
+      "snippet": {
+        "publishedAt": "2026-01-02T00:00:00Z",
+        "channelId": "UCaaaaaaaaaaaaaaaaaaaaaa",
+        "title": "Placeholder Scheduled Upload",
+        "description": "Scheduled placeholder description.",
+        "channelTitle": "Placeholder Channel",
+        "categoryId": "22",
+        "liveBroadcastContent": "none",
+        "localized": {
+          "title": "Placeholder Scheduled Upload",
+          "description": "Scheduled placeholder description."
+        }
+      },
+      "status": {
+        "uploadStatus": "processed",
+        "privacyStatus": "private",
+        "publishAt": "2026-03-01T15:00:00Z",
+        "license": "youtube",
+        "embeddable": true,
+        "publicStatsViewable": true,
+        "madeForKids": false,
+        "selfDeclaredMadeForKids": false
+      },
+      "contentDetails": {
+        "duration": "PT4M13S",
+        "dimension": "2d",
+        "definition": "hd",
+        "caption": "false",
+        "licensedContent": false,
+        "projection": "rectangular",
+        "hasCustomThumbnail": false
+      }
+    }
+  ],
+  "pageInfo": {
+    "totalResults": 2,
+    "resultsPerPage": 2
+  }
+}
