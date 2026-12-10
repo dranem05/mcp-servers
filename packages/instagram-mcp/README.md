@@ -8,7 +8,9 @@ media and account insights, and weekly Monday-based totals.
 
 Every request is a GET to `https://graph.instagram.com`. The server has no
 tool that posts, edits, comments or deletes; the only call that is not a
-data read is the token refresh, which is also a GET.
+data read is the token refresh, which is also a GET. Redirects are not
+followed, and a request with no response after 30 seconds is aborted.
+Tool errors come back flagged `isError`.
 
 ## Tools
 
@@ -99,7 +101,8 @@ press Ctrl-D.
 ```
 
 It prints only the username and the expiry date. The slug is any name you
-choose; it lets one machine hold tokens for several accounts. Pass
+choose from letters, digits, `_` and `-`; it lets one machine hold tokens
+for several accounts. Pass
 `--token-dir <dir>` to use another directory.
 
 ### 3. Build and run
@@ -148,7 +151,13 @@ Before an API call, the server checks the stored token:
   `expires_at` to now plus the returned `expires_in` (60 days). Meta only
   refreshes a token that is at least 24 hours old and not yet expired.
 - **Refresh fails:** the current token keeps being used, and the tool
-  result carries a `warnings` entry saying so.
+  result carries a `warnings` entry saying so. The server waits an hour
+  before trying to refresh again.
+- **Refresh works but saving fails:** the refreshed token is used, the
+  result warns that it could not be saved, and the save is retried on the
+  next call.
+- **A token is saved during a refresh:** if `save-token` replaced the file
+  while a refresh was in flight, the file is kept and its token is used.
 - **Expired:** an expired token cannot be refreshed. Tool calls return an
   error telling you to generate a new token in the App Dashboard and run
   `save-token` again.
@@ -167,6 +176,8 @@ or a log line; any echo of it in an API error message is replaced with
   `noDataFor` or a note.
 - **Follows under 100 followers:** `follows_and_unfollows` is not returned
   for accounts with fewer than 100 followers; `follows` is then `null`.
+  If that request fails outright, the weekly sums are still returned,
+  `follows` is `null`, and a note carries Meta's error.
 - **No weekly unique reach:** see "Why the weekly tool leaves out reach".
 - **`impressions` is deprecated** and refused.
 - **Media list:** at most the 10,000 most recent items; stories are only in
