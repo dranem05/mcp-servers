@@ -1,0 +1,109 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { apiErrorFrom, buildUrl, DEFAULT_API_VERSION, FetchLike, graphGet, graphGetPaged, InstagramApiError } from "./graph.js";
+import { FAKE_TOKEN, fakeFetch } from "./testing.js";
+
+test("buildUrl pins the version, host and params, and drops empty params", () => {
+  const u = buildUrl(DEFAULT_API_VERSION, "/me", { fields: "user_id,username", since: undefined, until: "" });
+  assert.equal(u.toString(), "https://graph.instagram.com/v27.0/me?fields=user_id%2Cusername");
+  assert.equal(buildUrl(undefined, "refresh_access_token").pathname, "/refresh_access_token");
+});
+
+test("graphGet issues a GET with the token as access_token", async () => {
+  const { fetch, calls } = fakeFetch(() => ({ body: { ok: true } }));
+  const body = await graphGet(fetch, buildUrl("v27.0", "me"), FAKE_TOKEN);
+  assert.deepEqual(body, { ok: true });
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].method, "GET");
+  assert.equal(calls[0].url.host, "graph.instagram.com");
+  assert.equal(calls[0].url.searchParams.get("access_token"), FAKE_TOKEN);
+});
+
+test("graphGet refuses any host other than graph.instagram.com, and plain http", async () => {
+  const { fetch, calls } = fakeFetch(() => ({ body: {} }));
+  await assert.rejects(graphGet(fetch, new URL("https://graph.facebook.com/v27.0/me"), FAKE_TOKEN), /only https:\/\/graph\.instagram\.com/);
+  await assert.rejects(graphGet(fetch, new URL("http://graph.instagram.com/v27.0/me"), FAKE_TOKEN), /only https/);
+  assert.equal(calls.length, 0);
+});
+
+const rateLimits: Array<[number, RegExp]> = [
+  [4, /app has made too many calls/],
+  [17, /account has made too many calls/],
+  [32, /too many calls for this account/],
+  [613, /within the last hour/],
+];
+for (const [code, hint] of rateLimits) {
+  test(`Meta error code ${code} maps to a readable rate-limit message`, () => {
+    const e = apiErrorFrom(400, JSON.stringify({ error: { message: "(#" + code + ") limit reached", type: "OAuthException", code } }), []);
+    assert.ok(e instanceof InstagramApiError);
+    assert.equal(e.code, code);
+    assert.match(e.message, new RegExp(`code ${code}`));
+    assert.match(e.message, /limit reached/);
+    assert.match(e.message, hint);
+  });
+}
+
+test("an invalid-metric error keeps Meta's message and adds the metric hint", () => {
+  const body = JSON.stringify({ error: { message: "(#100) metric[0] must be one of the following values: views, reach", code: 100 } });
+  const e = apiErrorFrom(400, body, []);
+  assert.match(e.message, /metric\[0\] must be one of/);
+  assert.match(e.message, /Hint: A metric, breakdown/);
+});
+
+test("code 190 points at generating a new token and save-token", () => {
+  const e = apiErrorFrom(400, JSON.stringify({ error: { message: "Error validating access token", code: 190, error_subcode: 463 } }), []);
+  assert.match(e.message, /subcode 463/);
+  assert.match(e.message, /save-token/);
+});
+
+test("the token never appears in an API error, even when Meta echoes it", async () => {
+  const { fetch } = fakeFetch(() => ({
+    status: 400,
+    body: { error: { message: `Invalid OAuth access token - Cannot parse access token ${FAKE_TOKEN}`, code: 190 } },
+  }));
+  const err = await graphGet(fetch, buildUrl("v27.0", "me"), FAKE_TOKEN).catch((e) => e);
+  assert.ok(err instanceof Error);
+  assert.match(err.message, /Cannot parse access token \[redacted\]/);
+  assert.ok(!err.message.includes(FAKE_TOKEN));
+  assert.ok(!JSON.stringify(err).includes(FAKE_TOKEN));
+});
+
+test("the token never appears in a non-JSON error body or a network error", async () => {
+  const html = fakeFetch(() => ({ status: 502, body: `<html>bad gateway ${FAKE_TOKEN}</html>` }));
+  const e1 = await graphGet(html.fetch, buildUrl("v27.0", "me"), FAKE_TOKEN).catch((e) => e);
+  assert.match(e1.message, /HTTP 502/);
+  assert.ok(!e1.message.includes(FAKE_TOKEN));
+
+  const failing: FetchLike = async (url) => {
+    throw new TypeError(`fetch failed for ${url}`);
+  };
+  const e2 = await graphGet(failing, buildUrl("v27.0", "me"), FAKE_TOKEN).catch((e) => e);
+  assert.match(e2.message, /Network error/);
+  assert.ok(!e2.message.includes(FAKE_TOKEN));
+});
+
+test("graphGetPaged follows paging.next until the limit, and reports more available", async () => {
+  const pages: Record<string, unknown> = {
+    "": { data: [{ id: "1" }, { id: "2" }], paging: { next: "https://graph.instagram.com/v27.0/17841400000000001/media?after=A" } },
+    A: { data: [{ id: "3" }, { id: "4" }], paging: { next: "https://graph.instagram.com/v27.0/17841400000000001/media?after=B" } },
+    B: { data: [{ id: "5" }] },
+  };
+  const { fetch, calls } = fakeFetch((u) => ({ body: pages[u.searchParams.get("after") ?? ""] }));
+  const first = buildUrl("v27.0", "17841400000000001/media", { limit: 3 });
+
+  const three = await graphGetPaged(fetch, first, FAKE_TOKEN, 3);
+  assert.deepEqual(three.items.map((i) => i.id), ["1", "2", "3"]);
+  assert.equal(three.truncated, true);
+  assert.equal(calls.length, 2);
+
+  const all = await graphGetPaged(fetch, first, FAKE_TOKEN, 100);
+  assert.deepEqual(all.items.map((i) => i.id), ["1", "2", "3", "4", "5"]);
+  assert.equal(all.truncated, false);
+  for (const c of calls) assert.equal(c.url.searchParams.get("access_token"), FAKE_TOKEN);
+});
+
+test("graphGetPaged will not follow a paging cursor to another host", async () => {
+  const { fetch, calls } = fakeFetch(() => ({ body: { data: [{ id: "1" }], paging: { next: "https://example.com/steal" } } }));
+  await assert.rejects(graphGetPaged(fetch, buildUrl("v27.0", "x/media"), FAKE_TOKEN, 10), /Refusing to call https:\/\/example\.com/);
+  assert.equal(calls.length, 1);
+});
