@@ -1,7 +1,7 @@
 import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync, chmodSync } from "node:fs";
 import { randomBytes } from "node:crypto";
 import { dirname, join } from "node:path";
-import { buildUrl, FetchLike, graphGet } from "./graph.js";
+import { buildUrl, FetchLike, graphGet, redact } from "./graph.js";
 
 export interface Credentials {
   access_token: string;
@@ -23,12 +23,31 @@ export const MIN_REFRESH_AGE_MS = DAY_MS;
 // for a server that is only started occasionally.
 export const REFRESH_WITHIN_MS = 45 * DAY_MS;
 
+// After a failed refresh, wait this long before trying again in this process.
+export const REFRESH_BACKOFF_MS = HOUR_MS;
+
+// The slug becomes part of a file name, so it is limited to characters that
+// can't change the directory or need quoting.
+const SLUG_RE = /^[A-Za-z0-9_-]+$/;
+
+export function assertSlug(slug: string): void {
+  if (!SLUG_RE.test(slug)) {
+    throw new Error(`Invalid slug ${JSON.stringify(slug)}: use only letters, digits, '_' and '-'.`);
+  }
+}
+
 export function credentialsPath(tokenDir: string, slug: string): string {
+  assertSlug(slug);
   return join(tokenDir, `instagram-${slug}-credentials.json`);
 }
 
+// POSIX single-quoting, so a suggested command works for any path.
+function shellQuote(value: string): string {
+  return `'${value.replace(/'/g, `'\\''`)}'`;
+}
+
 export function saveTokenCommand(slug: string, tokenDir?: string): string {
-  return `pbpaste | instagram-mcp save-token --slug ${slug}${tokenDir ? ` --token-dir ${tokenDir}` : ""}`;
+  return `pbpaste | instagram-mcp save-token --slug ${slug}${tokenDir ? ` --token-dir ${shellQuote(tokenDir)}` : ""}`;
 }
 
 const GENERATE_TOKEN_STEP =
@@ -38,9 +57,16 @@ export function readCredentials(path: string, slug: string, tokenDir?: string): 
   let raw: string;
   try {
     raw = readFileSync(path, "utf-8");
-  } catch {
+  } catch (e) {
+    const code = (e as NodeJS.ErrnoException)?.code;
+    if (code === "ENOENT") {
+      throw new Error(
+        `Credentials file not found: ${path}\n${GENERATE_TOKEN_STEP}, copy it, then run: ${saveTokenCommand(slug, tokenDir)}`
+      );
+    }
     throw new Error(
-      `Credentials file not found: ${path}\n${GENERATE_TOKEN_STEP}, copy it, then run: ${saveTokenCommand(slug, tokenDir)}`
+      `Could not read credentials file ${path} (${code ?? (e instanceof Error ? e.message : String(e))}). ` +
+        "Check that the file and its directory exist as expected and are readable by the user running the server (the file should be mode 0600 and owned by that user)."
     );
   }
   let creds: Partial<Credentials>;
@@ -115,6 +141,8 @@ export class TokenManager {
   private readonly opts: TokenManagerOptions;
   private inFlight: Promise<TokenState> | null = null;
   private readonly seen = new Set<string>();
+  private refreshFailedAt: number | null = null;
+  private unsaved: { from: string; creds: Credentials } | null = null;
 
   constructor(opts: TokenManagerOptions) {
     this.opts = opts;
@@ -139,26 +167,82 @@ export class TokenManager {
   }
 
   private async load(): Promise<TokenState> {
-    const { slug, tokenDir, tokenDirIsDefault } = this.opts;
-    const dirForMessages = tokenDirIsDefault ? undefined : tokenDir;
-    const creds = readCredentials(this.path, slug, dirForMessages);
+    const creds = this.read();
     this.seen.add(creds.access_token);
+
+    // A refreshed token whose save failed: keep using it while the file
+    // still holds the token it replaced, and retry the save.
+    if (this.unsaved) {
+      if (creds.access_token === this.unsaved.from) return this.persistRefreshed(this.unsaved.from, this.unsaved.creds);
+      this.unsaved = null;
+    }
+
     const now = this.opts.now();
     const decision = refreshDecision(creds, now);
-    if (decision === "expired") throw new Error(expiredTokenMessage(creds, slug, dirForMessages));
+    if (decision === "expired") throw new Error(expiredTokenMessage(creds, this.opts.slug, this.dirForMessages));
     if (decision === "none") return { creds, warnings: [] };
 
+    if (this.refreshFailedAt !== null && now.getTime() - this.refreshFailedAt < REFRESH_BACKOFF_MS) {
+      const retryAt = new Date(this.refreshFailedAt + REFRESH_BACKOFF_MS).toISOString();
+      return {
+        creds,
+        warnings: [
+          `Token refresh failed recently and will not be retried before ${retryAt}; the current token is still in use (it expires ${creds.expires_at}).`,
+        ],
+      };
+    }
+
+    let refreshed: Credentials;
     try {
-      const refreshed = await refreshToken(this.opts.fetch, creds, now);
-      this.seen.add(refreshed.access_token);
-      writeCredentialsAtomic(this.path, refreshed);
-      return { creds: refreshed, warnings: [] };
+      refreshed = await refreshToken(this.opts.fetch, creds, now);
     } catch (e) {
+      this.refreshFailedAt = now.getTime();
       const msg = e instanceof Error ? e.message : String(e);
       return {
         creds,
         warnings: [
-          `Token refresh failed, so the current token is still in use (it expires ${creds.expires_at}). Refresh error: ${msg}`,
+          `Token refresh failed, so the current token is still in use (it expires ${creds.expires_at}). Refresh error: ${redact(msg, this.seen)}`,
+        ],
+      };
+    }
+    this.refreshFailedAt = null;
+    this.seen.add(refreshed.access_token);
+    return this.persistRefreshed(creds.access_token, refreshed);
+  }
+
+  private get dirForMessages(): string | undefined {
+    return this.opts.tokenDirIsDefault ? undefined : this.opts.tokenDir;
+  }
+
+  private read(): Credentials {
+    return readCredentials(this.path, this.opts.slug, this.dirForMessages);
+  }
+
+  // Saves a refreshed token unless the file changed since it was read (for
+  // example save-token stored a new token meanwhile); then the file wins.
+  private persistRefreshed(from: string, refreshed: Credentials): TokenState {
+    let onDisk: Credentials | undefined;
+    try {
+      onDisk = this.read();
+    } catch {
+      onDisk = undefined;
+    }
+    if (onDisk && onDisk.access_token !== from) {
+      this.unsaved = null;
+      this.seen.add(onDisk.access_token);
+      return { creds: onDisk, warnings: [] };
+    }
+    try {
+      writeCredentialsAtomic(this.path, refreshed);
+      this.unsaved = null;
+      return { creds: refreshed, warnings: [] };
+    } catch (e) {
+      this.unsaved = { from, creds: refreshed };
+      const msg = e instanceof Error ? e.message : String(e);
+      return {
+        creds: refreshed,
+        warnings: [
+          `The token was refreshed, but saving it to ${this.path} failed (${redact(msg, this.seen)}). The refreshed token is in use for now and the save is retried on the next call; if the server restarts first, the previous token is used.`,
         ],
       };
     }

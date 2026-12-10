@@ -5,7 +5,6 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Readable } from "node:stream";
 import { runSaveToken } from "./save-token.js";
-import { credentialsPath } from "./credentials.js";
 import { FAKE_TOKEN, FAKE_USER_ID, FAKE_USERNAME, fakeFetch, Route } from "./testing.js";
 
 const root = mkdtempSync(join(tmpdir(), "instagram-mcp-save-"));
@@ -13,16 +12,16 @@ after(() => rmSync(root, { recursive: true, force: true }));
 let n = 0;
 const NOW = new Date("2026-06-15T12:00:00Z");
 
-async function run(stdinText: string, route: Route) {
+async function run(stdinText: string, route: Route, slug = "test") {
   const dir = join(root, `s${n++}`);
   const ff = fakeFetch(route);
   const out: string[] = [];
   const err: string[] = [];
   const code = await runSaveToken(
-    { slug: "test", tokenDir: dir, apiVersion: "v27.0", fetch: ff.fetch, now: () => NOW },
+    { slug, tokenDir: dir, apiVersion: "v27.0", fetch: ff.fetch, now: () => NOW },
     { stdin: Readable.from([Buffer.from(stdinText)]), out: (l) => out.push(l), err: (l) => err.push(l) }
   );
-  return { code, out: out.join("\n"), err: err.join("\n"), calls: ff.calls, path: credentialsPath(dir, "test") };
+  return { code, out: out.join("\n"), err: err.join("\n"), calls: ff.calls, path: join(dir, `instagram-${slug}-credentials.json`) };
 }
 
 const meOk: Route = (u) => (u.pathname === "/v27.0/me" ? { body: { user_id: FAKE_USER_ID, username: FAKE_USERNAME } } : undefined);
@@ -73,4 +72,12 @@ test("save-token refuses empty input and input with embedded whitespace without 
   assert.match(twoWords.err, /whitespace/);
   assert.ok(!twoWords.err.includes(FAKE_TOKEN));
   assert.equal(twoWords.calls.length, 0);
+});
+
+test("save-token rejects a malformed slug before calling the API", async () => {
+  const r = await run(FAKE_TOKEN, meOk, "../escape");
+  assert.equal(r.code, 1);
+  assert.match(r.err, /Invalid slug/);
+  assert.equal(r.calls.length, 0);
+  assert.equal(existsSync(r.path), false);
 });

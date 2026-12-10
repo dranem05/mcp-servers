@@ -5,6 +5,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { createServer } from "./server.js";
 import { runSaveToken } from "./save-token.js";
+import { assertSlug } from "./credentials.js";
 import { DEFAULT_API_VERSION, FetchLike } from "./graph.js";
 
 const DEFAULT_TOKEN_DIR = join(homedir(), ".config", "instagram-mcp");
@@ -14,6 +15,17 @@ interface CommonOpts {
   slug?: string;
   tokenDir: string;
   apiVersion: string;
+}
+
+// Exits with a usage error unless the slug is present and well formed.
+function checkSlug(slug: string | undefined): string {
+  if (!slug) program.error("error: required option '--slug <slug>' not specified");
+  try {
+    assertSlug(slug);
+  } catch (e) {
+    program.error(`error: ${(e as Error).message}`);
+  }
+  return slug;
 }
 
 program
@@ -26,7 +38,7 @@ program
   .option("--token-dir <dir>", "Directory containing credentials files", DEFAULT_TOKEN_DIR)
   .option("--api-version <version>", "Graph API version", DEFAULT_API_VERSION)
   .action(async (opts: CommonOpts) => {
-    if (!opts.slug) program.error("error: required option '--slug <slug>' not specified");
+    const slug = checkSlug(opts.slug);
     const shutdown = (): never => process.exit(0);
     process.on("SIGINT", shutdown);
     process.on("SIGTERM", shutdown);
@@ -34,7 +46,7 @@ program
     // Credentials are read on each tool call, so the server registers
     // cleanly before a token has been saved.
     const server = createServer({
-      slug: opts.slug!,
+      slug,
       tokenDir: opts.tokenDir,
       tokenDirIsDefault: opts.tokenDir === DEFAULT_TOKEN_DIR,
       apiVersion: opts.apiVersion,
@@ -51,8 +63,9 @@ program
   .option("--token-dir <dir>", "Directory for credentials files", DEFAULT_TOKEN_DIR)
   .option("--api-version <version>", "Graph API version", DEFAULT_API_VERSION)
   .action(async (opts: CommonOpts) => {
+    const slug = checkSlug(opts.slug);
     process.exitCode = await runSaveToken(
-      { slug: opts.slug!, tokenDir: opts.tokenDir, apiVersion: opts.apiVersion, fetch: realFetch, now: () => new Date() },
+      { slug, tokenDir: opts.tokenDir, apiVersion: opts.apiVersion, fetch: realFetch, now: () => new Date() },
       {
         stdin: process.stdin,
         out: (line) => process.stdout.write(`${line}\n`),

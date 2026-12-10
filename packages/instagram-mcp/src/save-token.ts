@@ -1,5 +1,5 @@
 import { buildUrl, FetchLike, graphGet, redact } from "./graph.js";
-import { Credentials, credentialsPath, TOKEN_LIFETIME_DAYS, writeCredentialsAtomic } from "./credentials.js";
+import { assertSlug, Credentials, credentialsPath, TOKEN_LIFETIME_DAYS, writeCredentialsAtomic } from "./credentials.js";
 
 export interface SaveTokenOptions {
   slug: string;
@@ -21,6 +21,7 @@ export interface SavedToken {
 // expires_at=now+60 days (the documented lifetime of a token generated in
 // the App Dashboard).
 export async function saveToken(opts: SaveTokenOptions): Promise<SavedToken> {
+  assertSlug(opts.slug);
   const token = opts.token.trim();
   if (!token) throw new Error("No token on stdin. Copy the token from the Meta App Dashboard and pipe it in, e.g. pbpaste | instagram-mcp save-token --slug <name>");
   if (/\s/.test(token)) throw new Error("The input contains whitespace inside the token; pipe in only the token itself.");
