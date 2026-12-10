@@ -11,7 +11,18 @@ export interface FetchResponseLike {
   text(): Promise<string>;
 }
 
-export type FetchLike = (url: string, init: { method: "GET"; headers?: Record<string, string> }) => Promise<FetchResponseLike>;
+export interface FetchInit {
+  method: "GET";
+  // A 3xx fails instead of being followed, so a request can't be sent on
+  // to another host.
+  redirect: "error";
+  signal?: AbortSignal;
+  headers?: Record<string, string>;
+}
+
+export type FetchLike = (url: string, init: FetchInit) => Promise<FetchResponseLike>;
+
+export const REQUEST_TIMEOUT_MS = 30_000;
 
 export const REDACTED = "[redacted]";
 
@@ -88,8 +99,10 @@ export function apiErrorFrom(status: number, body: string, secrets: string[]): I
     const msg = `Instagram API error (HTTP ${status}${label ? `, ${label}` : ""}): ${metaMessage}${hint ? `\nHint: ${hint}` : ""}`;
     return new InstagramApiError(redact(msg, secrets), status, code, subcode);
   }
-  const snippet = body.slice(0, 300);
-  return new InstagramApiError(redact(`Instagram API error (HTTP ${status}): ${snippet || "empty response body"}`, secrets), status);
+  // Redact the whole body before cutting it, so a cut through a token
+  // can't leave a partial token behind.
+  const snippet = redact(body, secrets).slice(0, 300);
+  return new InstagramApiError(`Instagram API error (HTTP ${status}): ${snippet || "empty response body"}`, status);
 }
 
 export type Params = Record<string, string | number | undefined>;
@@ -109,7 +122,7 @@ export function buildUrl(version: string | undefined, path: string, params: Para
 // graph.instagram.com (including paging cursors returned by the API), sets
 // the token as the access_token query parameter, and never lets the token
 // reach an error message.
-export async function graphGet(fetchFn: FetchLike, url: URL, token: string): Promise<any> {
+export async function graphGet(fetchFn: FetchLike, url: URL, token: string, timeoutMs = REQUEST_TIMEOUT_MS): Promise<any> {
   if (url.protocol !== "https:" || url.host !== GRAPH_HOST) {
     throw new Error(`Refusing to call ${url.protocol}//${url.host}: only https://${GRAPH_HOST} is allowed.`);
   }
@@ -119,9 +132,13 @@ export async function graphGet(fetchFn: FetchLike, url: URL, token: string): Pro
   let res: FetchResponseLike;
   let body: string;
   try {
-    res = await fetchFn(target.toString(), { method: "GET" });
+    res = await fetchFn(target.toString(), { method: "GET", redirect: "error", signal: AbortSignal.timeout(timeoutMs) });
     body = await res.text();
   } catch (e) {
+    const name = (e as any)?.name;
+    if (name === "TimeoutError" || name === "AbortError") {
+      throw new Error(`Network error calling ${GRAPH_HOST}: no response within ${timeoutMs / 1000}s; the request was aborted.`);
+    }
     const msg = e instanceof Error ? `${e.message}${(e as any).cause ? ` (${String((e as any).cause)})` : ""}` : String(e);
     throw new Error(redact(`Network error calling ${GRAPH_HOST}: ${msg}`, [token]));
   }
@@ -129,7 +146,7 @@ export async function graphGet(fetchFn: FetchLike, url: URL, token: string): Pro
   try {
     return JSON.parse(body);
   } catch {
-    throw new Error(redact(`Unexpected non-JSON response from ${GRAPH_HOST}: ${body.slice(0, 200)}`, [token]));
+    throw new Error(`Unexpected non-JSON response from ${GRAPH_HOST}: ${redact(body, [token]).slice(0, 200)}`);
   }
 }
 

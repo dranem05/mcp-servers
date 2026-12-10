@@ -17,6 +17,8 @@ test("graphGet issues a GET with the token as access_token", async () => {
   assert.equal(calls[0].method, "GET");
   assert.equal(calls[0].url.host, "graph.instagram.com");
   assert.equal(calls[0].url.searchParams.get("access_token"), FAKE_TOKEN);
+  assert.equal(calls[0].redirect, "error");
+  assert.equal(calls[0].hasSignal, true);
 });
 
 test("graphGet refuses any host other than graph.instagram.com, and plain http", async () => {
@@ -106,4 +108,46 @@ test("graphGetPaged will not follow a paging cursor to another host", async () =
   const { fetch, calls } = fakeFetch(() => ({ body: { data: [{ id: "1" }], paging: { next: "https://example.com/steal" } } }));
   await assert.rejects(graphGetPaged(fetch, buildUrl("v27.0", "x/media"), FAKE_TOKEN, 10), /Refusing to call https:\/\/example\.com/);
   assert.equal(calls.length, 1);
+});
+
+// A body that echoes the token across the point where the message is cut.
+function echoAcrossCut(cut: number): string {
+  const prefix = "x".repeat(cut - "access_token=".length - 17);
+  return `${prefix}access_token=${FAKE_TOKEN}&more=1`;
+}
+const leaksTokenPrefix = (msg: string) => msg.includes(FAKE_TOKEN.slice(0, 8));
+
+test("an error body is redacted before it is cut, so no partial token survives", async () => {
+  const body = echoAcrossCut(300);
+  assert.ok(leaksTokenPrefix(body.slice(0, 300)) && !body.slice(0, 300).includes(FAKE_TOKEN), "fixture must cut through the token");
+  const { fetch } = fakeFetch(() => ({ status: 500, body }));
+  const err = await graphGet(fetch, buildUrl("v27.0", "me"), FAKE_TOKEN).catch((e) => e);
+  assert.match(err.message, /HTTP 500/);
+  assert.ok(!leaksTokenPrefix(err.message), err.message);
+});
+
+test("a non-JSON success body is redacted before it is cut", async () => {
+  const body = echoAcrossCut(200);
+  assert.ok(leaksTokenPrefix(body.slice(0, 200)) && !body.slice(0, 200).includes(FAKE_TOKEN), "fixture must cut through the token");
+  const { fetch } = fakeFetch(() => ({ status: 200, body }));
+  const err = await graphGet(fetch, buildUrl("v27.0", "me"), FAKE_TOKEN).catch((e) => e);
+  assert.match(err.message, /non-JSON/);
+  assert.ok(!leaksTokenPrefix(err.message), err.message);
+});
+
+test("a request with no response is aborted after the timeout with a readable error", async () => {
+  let aborted = false;
+  const hanging: FetchLike = (_url, init) =>
+    new Promise((_resolve, reject) => {
+      init.signal?.addEventListener("abort", () => {
+        aborted = true;
+        reject(init.signal?.reason);
+      });
+    });
+  const started = Date.now();
+  const err = await graphGet(hanging, buildUrl("v27.0", "me"), FAKE_TOKEN, 50).catch((e) => e);
+  assert.ok(aborted, "the fetch should have been aborted through its signal");
+  assert.ok(Date.now() - started < 5000);
+  assert.match(err.message, /Network error calling graph\.instagram\.com: no response within 0\.05s/);
+  assert.ok(!err.message.includes(FAKE_TOKEN));
 });
