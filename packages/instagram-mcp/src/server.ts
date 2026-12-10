@@ -26,8 +26,11 @@ export interface ServerContext {
 const CAPTION_MAX = 200;
 const MEDIA_FIELDS = ["id", "media_type", "media_product_type", "permalink", "timestamp"];
 
+// Truncates by code points, so an emoji or other astral character is never
+// split into half a surrogate pair.
 function truncate(text: string, max: number): string {
-  return text.length > max ? `${text.slice(0, max).trimEnd()}…` : text;
+  const chars = Array.from(text);
+  return chars.length > max ? `${chars.slice(0, max).join("").trimEnd()}…` : text;
 }
 
 function pick(obj: any, keys: string[]): Record<string, unknown> {
@@ -54,7 +57,7 @@ export function createServer(ctx: ServerContext): McpServer {
   }
 
   function errorResult(e: unknown) {
-    return result({ error: e instanceof Error ? e.message : String(e) });
+    return { ...result({ error: e instanceof Error ? e.message : String(e) }), isError: true };
   }
 
   function withWarnings(data: Record<string, unknown>, warnings: string[]) {
@@ -64,13 +67,17 @@ export function createServer(ctx: ServerContext): McpServer {
   const url = (path: string, params?: Params) => buildUrl(ctx.apiVersion, path, params);
 
   // The professional account id for /{ig-user-id}/... edges: recorded in the
-  // credentials file by save-token, else looked up via /me.
+  // credentials file by save-token, else looked up via /me. Only user_id
+  // will do: /me's `id` is an app-scoped id, not the account id.
   async function userId(token: string, recorded?: string): Promise<string> {
     if (recorded) return recorded;
     const me = await graphGet(ctx.fetch, url("me", { fields: "user_id" }), token);
-    const id = me?.user_id ?? me?.id;
-    if (!id) throw new Error("Could not determine the Instagram user id: /me returned no user_id.");
-    return String(id);
+    if (me?.user_id === undefined || me?.user_id === null || me?.user_id === "") {
+      throw new Error(
+        "Could not determine the Instagram professional account id: /me returned no user_id. Check that the token was generated for an Instagram professional account under API setup with Instagram login."
+      );
+    }
+    return String(me.user_id);
   }
 
   server.tool(
@@ -244,8 +251,9 @@ export function createServer(ctx: ServerContext): McpServer {
             ...(breakdown === "follow_type" && metrics.includes("follows_and_unfollows")
               ? { follows: parseFollowsBreakdown(body) }
               : {}),
+            // paging is left out: its links embed the access token and a
+            // client can't use them.
             data: body?.data ?? [],
-            ...(body?.paging ? { paging: body.paging } : {}),
           },
           warnings
         );
@@ -283,19 +291,27 @@ export function createServer(ctx: ServerContext): McpServer {
 
         // Separate request: a breakdown applies to every metric in a call,
         // and only follows_and_unfollows supports follow_type.
-        const followsBody = await graphGet(
-          ctx.fetch,
-          url(`${id}/insights`, { metric: "follows_and_unfollows", breakdown: "follow_type", ...common }),
-          creds.access_token
-        );
-        const follows = parseFollowsBreakdown(followsBody);
-
+        // Its failure doesn't discard the sums above.
         const notes: string[] = [];
+        let follows: ReturnType<typeof parseFollowsBreakdown> = null;
+        let followsFailed = false;
+        try {
+          const followsBody = await graphGet(
+            ctx.fetch,
+            url(`${id}/insights`, { metric: "follows_and_unfollows", breakdown: "follow_type", ...common }),
+            creds.access_token
+          );
+          follows = parseFollowsBreakdown(followsBody);
+        } catch (e) {
+          followsFailed = true;
+          notes.push(`follows_and_unfollows request failed, so follows is null: ${e instanceof Error ? e.message : String(e)}`);
+        }
+
         if (withinLagWindow(range.endDate, now)) {
           notes.push(`endDate ${range.endDate} is within 2 days of today; Meta data can lag up to 48 hours, so these totals may still grow.`);
         }
         if (range.days < 7) notes.push(`Range covers ${range.days} of 7 days.`);
-        if (!follows) notes.push("follows_and_unfollows returned no data (Meta omits it for accounts under 100 followers).");
+        if (!follows && !followsFailed) notes.push("follows_and_unfollows returned no data (Meta omits it for accounts under 100 followers).");
         if (noData.length) notes.push(`No data returned for: ${noData.join(", ")} (usually means 0, or data not yet available).`);
 
         return withWarnings(

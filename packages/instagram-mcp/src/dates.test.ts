@@ -56,3 +56,11 @@ test("toUnix accepts a date, an ISO date-time with zone, and unix seconds; rejec
   assert.throws(() => toUnix("since", "2026-06-15T09:30", "start"), /since must be/);
   assert.throws(() => toUnix("since", "last week", "start"), /since must be/);
 });
+
+test("toUnix rejects impossible date-times instead of rolling them over", () => {
+  assert.throws(() => toUnix("since", "2026-02-30T10:00:00Z", "start"), /not a real calendar date/);
+  assert.throws(() => toUnix("since", "2026-06-15T24:00:00Z", "start"), /not a real date-time/);
+  assert.throws(() => toUnix("since", "2026-06-15T10:60:00Z", "start"), /not a real date-time/);
+  assert.throws(() => toUnix("since", "2026-06-15T10:00:61+02:00", "start"), /not a real date-time/);
+  assert.equal(toUnix("since", "2026-06-15T23:59:59Z", "start"), Date.parse("2026-06-15T23:59:59Z") / 1000);
+});

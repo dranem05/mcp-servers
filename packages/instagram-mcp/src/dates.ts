@@ -61,9 +61,16 @@ export function toUnix(name: string, value: string, edge: "start" | "end"): numb
     const r = dayRangeToUnix(v, v);
     return edge === "start" ? r.since : r.until;
   }
-  if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:?\d{2})$/.test(v)) {
+  const m = /^(\d{4}-\d{2}-\d{2})T(\d{2}):(\d{2})(?::(\d{2})(?:\.\d+)?)?(Z|[+-](\d{2}):?(\d{2}))$/.exec(v);
+  if (m) {
+    // Date.parse rolls impossible values over (or rejects them only on some
+    // engines), so check each part against the input first.
+    const [, date, hh, mm, ss, , offH, offM] = m;
+    assertDate(name, date);
+    const inRange = Number(hh) <= 23 && Number(mm) <= 59 && Number(ss ?? 0) <= 59 && Number(offH ?? 0) <= 14 && Number(offM ?? 0) <= 59;
     const ms = Date.parse(v);
-    if (!Number.isNaN(ms)) return Math.floor(ms / 1000);
+    if (inRange && !Number.isNaN(ms)) return Math.floor(ms / 1000);
+    throw new Error(`${name} is not a real date-time: ${value}`);
   }
   throw new Error(`${name} must be YYYY-MM-DD, an ISO 8601 date-time with a timezone, or unix seconds; got: ${value}`);
 }

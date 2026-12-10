@@ -48,7 +48,7 @@ async function harness(route: Route, dir = tokenDir(true)) {
   return {
     async call(name: string, args: Record<string, unknown> = {}) {
       ff.calls.length = 0;
-      const res = (await client.callTool({ name, arguments: args })) as { content: Array<{ text?: string }> };
+      const res = (await client.callTool({ name, arguments: args })) as { content: Array<{ text?: string }>; isError?: boolean };
       const text = res.content.map((c) => c.text ?? "").join("\n");
       allOutputs.push(text);
       allCalls.push(...ff.calls);
@@ -58,7 +58,7 @@ async function harness(route: Route, dir = tokenDir(true)) {
       } catch {
         json = undefined;
       }
-      return { text, json, calls: [...ff.calls] };
+      return { text, json, calls: [...ff.calls], isError: res.isError === true };
     },
     close: () => client.close(),
   };
@@ -324,12 +324,86 @@ test("a Meta error that echoes the token is redacted in tool output", async () =
   await h.close();
 });
 
+test("errors are flagged isError; successes are not", async () => {
+  const h = await harness((u) => (u.pathname === "/v27.0/me" ? { body: { username: FAKE_USERNAME } } : undefined));
+  const ok = await h.call("instagram_account");
+  assert.equal(ok.isError, false);
+  const bad = await h.call("instagram_weekly_metrics", { startMonday: "2026-06-16" });
+  assert.equal(bad.isError, true);
+  await h.close();
+});
+
+test("a successful response that echoes the token comes back redacted", async () => {
+  const h = await harness((u) => {
+    if (u.pathname === "/v27.0/me") return { body: { user_id: FAKE_USER_ID, username: `user_${FAKE_TOKEN}` } };
+    if (u.pathname.endsWith("/media")) return { body: { data: [{ id: "1", caption: `see ${FAKE_TOKEN}`, permalink: `https://example.invalid/?t=${FAKE_TOKEN}` }] } };
+    return undefined;
+  });
+  for (const tool of ["instagram_account", "instagram_recent_media"]) {
+    const { text, isError } = await h.call(tool);
+    assert.equal(isError, false);
+    assert.match(text, /\[redacted\]/);
+    assert.ok(!text.includes(FAKE_TOKEN), `${tool} leaked the token`);
+  }
+  await h.close();
+});
+
+test("instagram_account_insights drops paging, whose links embed the token", async () => {
+  const h = await harness(() => ({
+    body: {
+      data: [{ name: "views", total_value: { value: 1 } }],
+      paging: { previous: `https://graph.instagram.com/v27.0/x/insights?access_token=${FAKE_TOKEN}&since=1`, next: `https://graph.instagram.com/v27.0/x/insights?access_token=${FAKE_TOKEN}&until=2` },
+    },
+  }));
+  const { json } = await h.call("instagram_account_insights", { metrics: ["views"] });
+  assert.equal(json.paging, undefined);
+  assert.equal(json.totals.views, 1);
+  await h.close();
+});
+
+test("instagram_weekly_metrics keeps the sums when the follows request fails", async () => {
+  const h = await harness((u) => {
+    if (!u.pathname.endsWith("/insights")) return undefined;
+    if (u.searchParams.get("breakdown") === "follow_type") {
+      return { status: 400, body: { error: { message: `(#100) Incompatible breakdown for token ${FAKE_TOKEN}`, code: 100 } } };
+    }
+    return { body: { data: [{ name: "views", total_value: { value: 1000 } }] } };
+  });
+  const { json, isError, text } = await h.call("instagram_weekly_metrics", { startMonday: "2026-06-15" });
+  assert.equal(isError, false);
+  assert.equal(json.totals.views, 1000);
+  assert.equal(json.follows, null);
+  assert.ok(json.notes.some((x: string) => /follows_and_unfollows request failed.*Incompatible breakdown/.test(x)));
+  assert.ok(!json.notes.some((x: string) => /under 100 followers/.test(x)));
+  assert.ok(!text.includes(FAKE_TOKEN));
+  await h.close();
+});
+
+test("a /me without user_id is an error; the app-scoped id is not used", async () => {
+  const h = await harness((u) => (u.pathname === "/v27.0/me" ? { body: { id: "999" } } : { body: { data: [] } }), tokenDir(true, { userId: false }));
+  const { json, calls, isError } = await h.call("instagram_recent_media");
+  assert.equal(isError, true);
+  assert.match(json.error, /no user_id/);
+  assert.deepEqual(calls.map((c) => c.url.pathname), ["/v27.0/me"]);
+  await h.close();
+});
+
+test("caption truncation never splits a surrogate pair", async () => {
+  const caption = `${"a".repeat(199)}😀b`;
+  const h = await harness((u) => (u.pathname.endsWith("/media") ? { body: { data: [{ id: "1", caption }] } } : undefined));
+  const { json } = await h.call("instagram_recent_media");
+  assert.equal(json.media[0].caption, `${"a".repeat(199)}😀…`);
+  await h.close();
+});
+
 test("every request any tool made was a GET to graph.instagram.com, and no output held the token", () => {
   assert.ok(allCalls.length > 15, `expected the tests above to have made requests, got ${allCalls.length}`);
   for (const c of allCalls) {
     assert.equal(c.method, "GET");
     assert.equal(c.url.protocol, "https:");
     assert.equal(c.url.host, "graph.instagram.com");
+    assert.equal(c.redirect, "error");
+    assert.equal(c.hasSignal, true);
   }
   assert.ok(allOutputs.length > 15);
   for (const o of allOutputs) assert.ok(!o.includes(FAKE_TOKEN));
