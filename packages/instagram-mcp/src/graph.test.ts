@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { apiErrorFrom, buildUrl, DEFAULT_API_VERSION, FetchLike, graphGet, graphGetPaged, InstagramApiError } from "./graph.js";
+import { apiErrorFrom, buildUrl, DEFAULT_API_VERSION, FetchLike, graphGet, graphGetPaged, graphPost, InstagramApiError } from "./graph.js";
 import { FAKE_TOKEN, fakeFetch } from "./testing.js";
 
 test("buildUrl pins the version, host and params, and drops empty params", () => {
@@ -156,5 +156,78 @@ test("permission errors name the Unified login permissions", () => {
   for (const code of [10, 200]) {
     const e = apiErrorFrom(403, JSON.stringify({ error: { message: "(#10) Application does not have permission for this action", code } }), []);
     assert.match(e.message, /instagram_basic and instagram_manage_insights/);
+  }
+});
+
+test("permission errors on publishing calls name instagram_content_publish", () => {
+  for (const code of [10, 200]) {
+    const e = apiErrorFrom(403, JSON.stringify({ error: { message: "(#10) Application does not have permission for this action", code } }), [], "publish");
+    assert.match(e.message, /instagram_content_publish/);
+    assert.doesNotMatch(e.message, /instagram_manage_insights/);
+  }
+});
+
+const ID = "17841400000000001";
+
+test("graphPost sends one form-encoded POST with the token in the body, not the URL", async () => {
+  const { fetch, calls } = fakeFetch(() => ({ body: { id: "1" } }));
+  const body = await graphPost(fetch, buildUrl("v27.0", `${ID}/media`), { image_url: "https://example.com/a.jpg", caption: "a&b=c+d", alt_text: undefined, x: "" }, FAKE_TOKEN);
+  assert.deepEqual(body, { id: "1" });
+  assert.equal(calls.length, 1);
+  const c = calls[0];
+  assert.equal(c.method, "POST");
+  assert.equal(c.url.toString(), `https://graph.facebook.com/v27.0/${ID}/media`);
+  assert.equal(c.redirect, "error");
+  assert.equal(c.hasSignal, true);
+  assert.equal(c.headers?.["content-type"], "application/x-www-form-urlencoded;charset=UTF-8");
+  assert.deepEqual([...c.form!.entries()], [
+    ["image_url", "https://example.com/a.jpg"],
+    ["caption", "a&b=c+d"],
+    ["access_token", FAKE_TOKEN],
+  ]);
+});
+
+test("graphPost refuses other hosts, plain http, a query string, and any path but /{id}/media and /{id}/media_publish", async () => {
+  const { fetch, calls } = fakeFetch(() => ({ body: { id: "1" } }));
+  const refused: Array<[string, RegExp]> = [
+    [`https://graph.instagram.com/v27.0/${ID}/media`, /only https:\/\/graph\.facebook\.com/],
+    [`http://graph.facebook.com/v27.0/${ID}/media`, /only https/],
+    [`https://graph.facebook.com.example.com/v27.0/${ID}/media`, /only https/],
+    [`https://graph.facebook.com/v27.0/${ID}/media?access_token=x`, /no query string/],
+    [`https://graph.facebook.com/v27.0/me/media`, /Refusing to POST/],
+    [`https://graph.facebook.com/v27.0/${ID}/comments`, /Refusing to POST/],
+    [`https://graph.facebook.com/v27.0/${ID}/media/extra`, /Refusing to POST/],
+    [`https://graph.facebook.com/v27.0/${ID}`, /Refusing to POST/],
+    [`https://graph.facebook.com/v27.0/${ID}/media_publish/`, /Refusing to POST/],
+    [`https://graph.facebook.com/v27.0/${ID}/x/../media%2F`, /Refusing to POST/],
+    [`https://graph.facebook.com/${ID}/media`, /Refusing to POST/],
+  ];
+  for (const [u, error] of refused) {
+    await assert.rejects(graphPost(fetch, new URL(u), { creation_id: "1" }, FAKE_TOKEN), error, u);
+  }
+  await assert.rejects(graphPost(fetch, buildUrl("v27.0", `${ID}/media`), { access_token: "other" }, FAKE_TOKEN), /access_token is set by graphPost/);
+  assert.equal(calls.length, 0);
+  await graphPost(fetch, buildUrl("v27.0", `${ID}/media_publish`), { creation_id: "1" }, FAKE_TOKEN);
+  assert.equal(calls.length, 1);
+});
+
+test("graphPost never lets the token reach an error", async () => {
+  const echo = fakeFetch(() => ({ status: 400, body: { error: { message: `bad ${FAKE_TOKEN}`, code: 100 } } }));
+  const e1 = await graphPost(echo.fetch, buildUrl("v27.0", `${ID}/media`), {}, FAKE_TOKEN).catch((e) => e);
+  assert.match(e1.message, /bad \[redacted\]/);
+
+  const html = fakeFetch(() => ({ status: 502, body: `<html>${FAKE_TOKEN}</html>` }));
+  const e2 = await graphPost(html.fetch, buildUrl("v27.0", `${ID}/media`), {}, FAKE_TOKEN).catch((e) => e);
+  assert.match(e2.message, /HTTP 502/);
+
+  const failing: FetchLike = async (url, init) => {
+    throw new TypeError(`fetch failed for ${url} with ${init.body}`);
+  };
+  const e3 = await graphPost(failing, buildUrl("v27.0", `${ID}/media`), {}, FAKE_TOKEN).catch((e) => e);
+  assert.match(e3.message, /Network error/);
+
+  for (const e of [e1, e2, e3]) {
+    assert.ok(!e.message.includes(FAKE_TOKEN), e.message);
+    assert.ok(!JSON.stringify(e).includes(FAKE_TOKEN));
   }
 });

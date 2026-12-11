@@ -32,7 +32,7 @@ function checkSlug(slug: string | undefined): string {
 
 program
   .name("instagram-mcp")
-  .description("Read-only Instagram MCP server (account, media, stories, insights) for Instagram professional accounts")
+  .description("Instagram MCP server for Instagram professional accounts (account, media, stories, insights; publish a feed image or Story)")
   // Root options must come before a subcommand name, so save-token's own
   // options don't collide with them.
   .enablePositionalOptions()

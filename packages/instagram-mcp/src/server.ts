@@ -2,7 +2,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { expiryStatus, TokenManager } from "./credentials.js";
 import { chooseAccount, listAssignedAccounts } from "./accounts.js";
-import { buildUrl, FetchLike, graphGet, graphGetPaged, InstagramApiError, Params, redact } from "./graph.js";
+import { buildUrl, FetchLike, graphGet, graphGetPaged, graphPost, InstagramApiError, Params, redact } from "./graph.js";
 import { resolveWeeklyRange, toUnix, withinLagWindow } from "./dates.js";
 import {
   ACCOUNT_METRICS,
@@ -14,6 +14,17 @@ import {
   parseTotals,
   WEEKLY_SUM_METRICS,
 } from "./insights.js";
+import {
+  ALT_TEXT_MAX,
+  CAPTION_MAX as PUBLISH_CAPTION_MAX,
+  HASHTAG_MAX,
+  MENTION_MAX,
+  POLL_INTERVAL_MS,
+  POLL_TIMEOUT_MS,
+  validateAltText,
+  validateCaption,
+  validateImageUrl,
+} from "./publish.js";
 
 export interface ServerContext {
   slug: string;
@@ -22,9 +33,14 @@ export interface ServerContext {
   apiVersion: string;
   fetch: FetchLike;
   now: () => Date;
+  // Waiting between container status checks; tests inject instant versions.
+  sleep?: (ms: number) => Promise<void>;
+  // Milliseconds from a monotonic clock, for the status-check deadline.
+  clock?: () => number;
 }
 
 const CAPTION_MAX = 200;
+const PUBLISHED_FIELDS = ["id", "permalink", "media_type", "timestamp"];
 const MEDIA_FIELDS = ["id", "media_type", "media_product_type", "permalink", "timestamp"];
 
 // Truncates by code points, so an emoji or other astral character is never
@@ -353,6 +369,239 @@ export function createServer(ctx: ServerContext): McpServer {
           },
           warnings
         );
+      } catch (e) {
+        return errorResult(e, true);
+      }
+    }
+  );
+
+  // Publishing. A call creates one container, waits for it to be FINISHED,
+  // and sends media_publish at most once; nothing here retries a POST, and
+  // a failed or unknown publish outcome is reported rather than repeated.
+  const sleep = ctx.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
+  const clock = ctx.clock ?? (() => performance.now());
+
+  // One publish at a time per server, so a client that gives up on a slow
+  // call and calls again can't start a second post while the first is
+  // still in flight.
+  let publishInFlight = false;
+
+  type PublishKind = "image" | "story";
+  const CHECK_RECENT: Record<PublishKind, string> = {
+    image: "Check instagram_recent_media",
+    story: "Check instagram_stories",
+  };
+
+  // The params graphPost would send: it drops undefined and empty values.
+  const sentParams = (params: Params): Params =>
+    Object.fromEntries(Object.entries(params).filter(([, v]) => v !== undefined && v !== ""));
+
+  // Meta returns ids as strings. A JSON number this long has already lost
+  // precision in parsing, so it could name the wrong object; it is treated
+  // as no id.
+  const idOf = (body: any): string | undefined => (typeof body?.id === "string" ? body.id : undefined);
+
+  function publishOutcomeUnknown(kind: PublishKind, containerId: string, detail: string): Error {
+    return new Error(
+      `Publish outcome unknown: the media_publish request for container ${containerId} ${detail}. ` +
+        `The post may or may not have gone out. ${CHECK_RECENT[kind]} before trying again; this server never retries publishing.`
+    );
+  }
+
+  // Polls the container until FINISHED. Throws, naming the container and its
+  // last status, on any other outcome; the caller publishes only on return.
+  async function waitForFinished(containerId: string, token: string): Promise<void> {
+    const deadline = clock() + POLL_TIMEOUT_MS;
+    for (;;) {
+      let body: any;
+      try {
+        body = await graphGet(ctx.fetch, url(containerId, { fields: "status_code" }), token, undefined, "publish");
+      } catch (e) {
+        throw new Error(
+          `Could not read the status of container ${containerId}, so it was not published: ${e instanceof Error ? e.message : String(e)}`
+        );
+      }
+      const status = typeof body?.status_code === "string" ? body.status_code : undefined;
+      switch (status) {
+        case "FINISHED":
+          return;
+        case "IN_PROGRESS":
+          if (clock() + POLL_INTERVAL_MS > deadline) {
+            throw new Error(
+              `Container ${containerId} was still IN_PROGRESS after ${POLL_TIMEOUT_MS / 1000}s (last status IN_PROGRESS), so it was not published. Nothing was posted; a new call creates a new container.`
+            );
+          }
+          await sleep(POLL_INTERVAL_MS);
+          continue;
+        case "ERROR":
+          throw new Error(
+            `Container ${containerId} failed processing (last status ERROR), so it was not published. Common causes: the image is not a JPEG, is not publicly reachable, or is outside the size or aspect-ratio limits.`
+          );
+        case "EXPIRED":
+          throw new Error(`Container ${containerId} expired (last status EXPIRED), so it was not published.`);
+        case "PUBLISHED":
+          throw new Error(
+            `Container ${containerId} reported PUBLISHED before this call published it (last status PUBLISHED). Nothing more was sent. Check recent media to see what is live.`
+          );
+        default:
+          throw new Error(
+            `Container ${containerId} returned an unrecognized status (last status ${status === undefined ? "none" : JSON.stringify(status).slice(0, 80)}), so it was not published.`
+          );
+      }
+    }
+  }
+
+  async function publish(kind: PublishKind, containerParams: Params, dryRun: boolean) {
+    const { creds, warnings } = tokens.get();
+    const token = creds.access_token;
+    const v = ctx.apiVersion;
+
+    if (dryRun) {
+      const accountId = creds.user_id ?? "{ig-user-id: looked up from the token when publishing}";
+      return withWarnings(
+        {
+          dry_run: true,
+          nothing_sent: true,
+          requests: [
+            { step: "create container", method: "POST", path: `/${v}/${accountId}/media`, params: sentParams(containerParams) },
+            {
+              step: `wait until the container is FINISHED (checked every ${POLL_INTERVAL_MS / 1000}s for up to ${POLL_TIMEOUT_MS / 1000}s)`,
+              method: "GET",
+              path: `/${v}/{container-id}`,
+              params: { fields: "status_code" },
+            },
+            { step: "publish (once, never retried)", method: "POST", path: `/${v}/${accountId}/media_publish`, params: { creation_id: "{container-id}" } },
+            { step: "read the published post", method: "GET", path: `/${v}/{media-id}`, params: { fields: PUBLISHED_FIELDS.join(",") } },
+          ],
+        },
+        warnings
+      );
+    }
+
+    if (publishInFlight) {
+      throw new Error("Another publish call is still running on this server. Wait for its result, then check recent media before publishing again.");
+    }
+    publishInFlight = true;
+    try {
+      const id = await userId(token, creds.user_id);
+
+      let created: any;
+      try {
+        created = await graphPost(ctx.fetch, url(`${id}/media`), containerParams, token);
+      } catch (e) {
+        // Keeps the error's type, so explain() still adds its hints.
+        if (e instanceof Error) {
+          e.message = `Creating the media container failed, so nothing was published: ${e.message}`;
+          throw e;
+        }
+        throw new Error(`Creating the media container failed, so nothing was published: ${String(e)}`);
+      }
+      const containerId = idOf(created);
+      if (containerId === undefined || !/^\d+$/.test(containerId)) {
+        throw new Error("Meta's response to creating the container had no numeric container id, so nothing was published.");
+      }
+
+      await waitForFinished(containerId, token);
+
+      // The single media_publish request. Any failure here, including a
+      // 4xx, is reported as an unknown outcome rather than retried.
+      let published: any;
+      try {
+        published = await graphPost(ctx.fetch, url(`${id}/media_publish`), { creation_id: containerId }, token);
+      } catch (e) {
+        throw publishOutcomeUnknown(kind, containerId, `failed: ${e instanceof Error ? e.message : String(e)}`);
+      }
+      const mediaId = idOf(published);
+      if (mediaId === undefined) {
+        throw publishOutcomeUnknown(kind, containerId, "returned no media id");
+      }
+
+      // The post is live from here on, so nothing below may report an error.
+      const out: Record<string, unknown> = { published: true, media_id: mediaId, container_id: containerId };
+      if (!/^\d+$/.test(mediaId)) {
+        out.note = "Published. Meta returned a non-numeric media id, so its details were not read. Do not publish again.";
+        return withWarnings(out, warnings);
+      }
+      try {
+        const details = await graphGet(ctx.fetch, url(mediaId, { fields: PUBLISHED_FIELDS.join(",") }), token, undefined, "publish");
+        Object.assign(out, pick(details, PUBLISHED_FIELDS.filter((f) => f !== "id")));
+      } catch (e) {
+        out.note = `Published, but its details could not be read: ${e instanceof Error ? e.message : String(e)}. Do not publish again.`;
+      }
+      return withWarnings(out, warnings);
+    } finally {
+      publishInFlight = false;
+    }
+  }
+
+  const PUBLIC_WARNING =
+    "Posts publicly to the account, and cannot be undone through this server (it has no delete tool). " +
+    "It creates one media container, waits until Meta reports it FINISHED (checked every 2 s for up to 60 s), then sends one publish request; it never retries publishing. " +
+    "If the result says the outcome is unknown, the post may be live: check recent media before calling again. " +
+    "Meta fetches image_url itself, so it must be a publicly reachable https URL to a JPEG (PNG is rejected), at most 8 MB. " +
+    "Meta allows 100 published posts per rolling 24 hours (see instagram_publishing_limit). Needs the instagram_content_publish permission. " +
+    "dry_run: true checks the inputs and returns the requests that would be sent, without sending any.";
+
+  server.tool(
+    "instagram_publish_image",
+    `Publish one image to the feed. ${PUBLIC_WARNING} ` +
+      "Feed images: aspect ratio 4:5 to 1.91:1, width 320 to 1440 px. " +
+      `caption: at most ${PUBLISH_CAPTION_MAX} characters (UTF-16 code units, so an emoji counts as 2), ${HASHTAG_MAX} hashtags and ${MENTION_MAX} @-mentions. ` +
+      `alt_text: at most ${ALT_TEXT_MAX} characters.`,
+    {
+      image_url: z.string().describe("Public https URL of a JPEG image"),
+      caption: z.string().optional().describe(`Caption, at most ${PUBLISH_CAPTION_MAX} characters, ${HASHTAG_MAX} hashtags, ${MENTION_MAX} @-mentions`),
+      alt_text: z.string().optional().describe(`Alt text for the image, at most ${ALT_TEXT_MAX} characters`),
+      dry_run: z.boolean().optional().describe("Check inputs and show the requests without sending any (default false)"),
+    },
+    async ({ image_url, caption, alt_text, dry_run }) => {
+      try {
+        validateImageUrl(image_url);
+        if (caption !== undefined) validateCaption(caption);
+        if (alt_text !== undefined) validateAltText(alt_text);
+        return await publish("image", { image_url, caption, alt_text }, dry_run === true);
+      } catch (e) {
+        return errorResult(e, true);
+      }
+    }
+  );
+
+  server.tool(
+    "instagram_publish_story",
+    `Publish one image as a Story. ${PUBLIC_WARNING} ` +
+      "Stories take no caption or alt text; 9:16 is recommended. Link, poll and location stickers cannot be added to a Story through the API.",
+    {
+      image_url: z.string().describe("Public https URL of a JPEG image"),
+      dry_run: z.boolean().optional().describe("Check inputs and show the requests without sending any (default false)"),
+    },
+    async ({ image_url, dry_run }) => {
+      try {
+        validateImageUrl(image_url);
+        return await publish("story", { image_url, media_type: "STORIES" }, dry_run === true);
+      } catch (e) {
+        return errorResult(e, true);
+      }
+    }
+  );
+
+  server.tool(
+    "instagram_publishing_limit",
+    "Read-only. How many posts the account has published in the current rolling 24-hour window (quota_usage) and the limit that applies (config: quota_total, quota_duration in seconds), from /{ig-user-id}/content_publishing_limit.",
+    {},
+    async () => {
+      try {
+        const { creds, warnings } = tokens.get();
+        const id = await userId(creds.access_token, creds.user_id);
+        const body = await graphGet(
+          ctx.fetch,
+          url(`${id}/content_publishing_limit`, { fields: "quota_usage,config" }),
+          creds.access_token,
+          undefined,
+          "publish"
+        );
+        const first = Array.isArray(body?.data) ? body.data[0] : undefined;
+        const limit = pick(first, ["quota_usage", "config"]);
+        return withWarnings(Object.keys(limit).length ? limit : { note: "Meta returned no publishing limit data." }, warnings);
       } catch (e) {
         return errorResult(e, true);
       }

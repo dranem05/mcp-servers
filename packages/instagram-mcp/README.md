@@ -1,15 +1,20 @@
 # @dranem05/instagram-mcp
 
-Read-only MCP server for Instagram professional accounts (Business or
-Creator), using the
+MCP server for Instagram professional accounts (Business or Creator),
+using the
 [Instagram API with Unified Login](https://developers.facebook.com/documentation/instagram-platform/instagram-api-with-unified-login/get-started)
 on `graph.facebook.com`: account stats, recent media, live stories,
-media and account insights, and weekly Monday-based totals.
+media and account insights, weekly Monday-based totals, and publishing a
+single feed image or image Story.
 
-Every request is a GET to `https://graph.facebook.com`. The server has no
-tool that posts, edits, comments or deletes. Redirects are not followed,
-and a request with no response after 30 seconds is aborted. Tool errors
-come back flagged `isError`.
+Every request goes to `https://graph.facebook.com`. The read tools only
+send GET requests. The two publish tools are the only ones that send a
+POST, and only to `/{ig-user-id}/media` and `/{ig-user-id}/media_publish`
+(see [Publishing](#publishing)). The server has no tool that edits,
+comments or deletes, so a published post cannot be removed through it.
+Redirects are not followed, no request is retried, and a request with no
+response after 30 seconds is aborted. Tool errors come back flagged
+`isError`.
 
 ## Tools
 
@@ -21,6 +26,12 @@ come back flagged `isError`.
 | `instagram_media_insights` | Insights for one post, reel or story. Params: `media_id`, `metrics` (optional). It first reads the media's `owner` and refuses media that belongs to a different account than the one this server reads (a token can read every account assigned to it); when Meta returns no owner, the result carries a warning that ownership could not be checked. With no metrics, it uses the media's `media_product_type` and requests a default set: `views, reach, likes, comments, shares, saved, total_interactions` for FEED and REELS (and when the type is unknown), `views, reach, replies, shares, total_interactions` for STORY. |
 | `instagram_account_insights` | Thin passthrough to `/{ig-user-id}/insights`: `metrics` (array), `period` (default `day`), `metric_type` (`total_value` or `time_series`), `since`, `until`, `breakdown`, `timeframe`. Returns Meta's `data` plus a `totals` map, and a follows/unfollows split when you ask for `follows_and_unfollows` with `breakdown: "follow_type"`. |
 | `instagram_weekly_metrics` | Totals for a Monday-based range: `views, total_interactions, likes, comments, shares, saves`, plus `follows`, `unfollows` and `net`. Params: `startMonday` (must be a Monday), `endDate` (optional, inclusive; defaults to that week's Sunday, or yesterday if the week is not over). |
+| `instagram_publishing_limit` | Read-only. `quota_usage` (posts published in the current rolling 24 hours) and `config` (`quota_total`, `quota_duration` in seconds), from `/{ig-user-id}/content_publishing_limit`. |
+| `instagram_publish_image` | **Posts publicly.** Publishes one JPEG to the feed. Params: `image_url`, `caption` (optional), `alt_text` (optional), `dry_run` (optional, default false). See [Publishing](#publishing). |
+| `instagram_publish_story` | **Posts publicly.** Publishes one JPEG as a Story. Params: `image_url`, `dry_run` (optional, default false). No caption or alt text. See [Publishing](#publishing). |
+
+The first seven tools only read. The two publish tools post to the
+account and cannot be undone through this server.
 
 ### Why the weekly tool leaves out reach
 
@@ -65,10 +76,15 @@ required.
    Instagram > Customize > API setup with Unified login**. (It may also
    appear in the sidebar under Instagram.)
 2. **Create new configuration.** Keep `instagram_basic`, add
-   `instagram_manage_insights`, and remove the other permissions; this
-   server only reads.
+   `instagram_manage_insights`, and add `instagram_content_publish` only
+   if you want the publish tools to work. Remove the other permissions.
    - `instagram_basic`: profile and media.
    - `instagram_manage_insights`: account and media insights.
+   - `instagram_content_publish`: publishing feed images and Stories, and
+     reading the publishing limit. Meta's permission table for publishing
+     also lists `pages_read_engagement`. Without `instagram_content_publish`, the
+     publish tools return a permission error naming it and the read tools
+     are unaffected.
 3. Choose the **token expiration**. "Never" is one of the options. Note
    the date if you pick one that expires.
 4. **Use this configuration.** It asks for a redirect URL, which must be
@@ -173,6 +189,92 @@ call on the recorded account id fails with Meta's code 100, the error adds
 that the account may no longer be assigned to this token, with the
 `save-token` command to pick an assigned one.
 
+## Publishing
+
+`instagram_publish_image` and `instagram_publish_story` **post publicly
+to the account**. This server has no delete tool, so a post can only be
+removed in the Instagram app. Try `dry_run: true` first: it checks the
+inputs and the credentials file and returns the exact requests (paths and
+params, never the token) that a real call would send, without sending
+any.
+
+A call follows Meta's container flow, once:
+
+1. `POST /{ig-user-id}/media` with `image_url`, and `caption` and
+   `alt_text` when given (a Story sends `media_type=STORIES` instead, with
+   no caption or alt text). Meta returns a container id.
+2. `GET /{container-id}?fields=status_code`, every 2 seconds for up to 60
+   seconds, until the status is `FINISHED`.
+3. `POST /{ig-user-id}/media_publish` with `creation_id=<container id>`.
+   Meta returns the media id.
+4. `GET /{media-id}?fields=id,permalink,media_type,timestamp`. The result
+   carries `media_id`, `container_id` and those fields (a Story may have
+   no permalink; missing fields are left out).
+
+POST parameters and the token are sent form-encoded in the request body,
+so a caption reaches Meta byte for byte, newlines, emoji, `&`, `=`, `#`
+and `+` included.
+
+### No retries, and why
+
+A double post on a public account is the failure this design exists to
+prevent, so:
+
+- **One container and one publish request per call.** Nothing is
+  retried: not the container, not `media_publish`.
+- **Publishes only on `FINISHED`.** On `ERROR`, `EXPIRED`, an unrecognized
+  status, a failed status check, or still `IN_PROGRESS` after 60 seconds,
+  nothing is published and the error names the container id and its last
+  status. `PUBLISHED` on the container this call just created is reported,
+  and nothing more is sent.
+- **An unknown outcome is reported, not repeated.** If the publish request
+  fails in any way (network error, timeout, an HTTP error, an unreadable
+  body, or no media id), the error says the post may or may not have gone
+  out, gives the container id, and says to check `instagram_recent_media`
+  (or `instagram_stories`) before trying again.
+- **Success after publish is final.** If reading the post's details fails
+  after Meta accepted the publish, the call still succeeds with the media
+  id and a note, so nothing invites a retry.
+- **One publish at a time.** A second publish call while one is still
+  running on the same server is refused before any request. A client that
+  gives up waiting on a slow call can't start a second post this way;
+  note the first call may still post after the client stopped waiting, so
+  check recent media before calling again.
+
+### Limits checked before any request
+
+A call that breaks one of these is refused with a clear error, and
+nothing is sent:
+
+- `image_url` must parse as an `https` URL, with no surrounding
+  whitespace. The server never fetches the image itself.
+- `caption`: at most 2,200 characters, 30 hashtags and 20 @-mentions.
+- `alt_text`: at most 1,000 characters.
+
+Characters are counted as UTF-16 code units, so an emoji counts as 2.
+That is never fewer than Meta's count under any reading, so a caption
+accepted here is never over Meta's limit. Hashtags and mentions are
+counted the same strict way: every `#` or `@` followed by a character
+other than whitespace or another `#`/`@` counts, so `C#1` and an email
+address count too. Text with a broken (unpaired surrogate) character is
+refused, since it cannot be sent unchanged.
+
+### Limits Meta enforces that this server cannot check
+
+The server never sees the file, so these are documented, not checked:
+
+- **JPEG only.** Meta rejects PNG and other formats; the container ends
+  in `ERROR`.
+- **Publicly reachable URL.** Meta fetches the image from `image_url`.
+- **Feed images:** aspect ratio 4:5 to 1.91:1, width 320 to 1440 px, at
+  most 8 MB.
+- **Stories:** 9:16 recommended. Link, poll and location stickers cannot
+  be added to a Story through the API.
+- **100 published posts per rolling 24 hours.** `instagram_publishing_limit`
+  shows the current usage.
+- **Permissions:** `instagram_content_publish` and `instagram_basic`
+  (Meta's table also lists `pages_read_engagement`).
+
 ## Token expiry
 
 Whether the token expires depends on the expiration chosen in the Unified
@@ -242,6 +344,10 @@ follows, `NON_FOLLOWER` is unfollows).
 - **Range length:** Meta may cap how long a `since`..`until` range can be
   for account insights. A longer `endDate` is passed through, and Meta's
   error is returned if it refuses.
+- **Publishing:** the container flow, `alt_text`, the `content_publishing_limit`
+  response shape, and the form-encoded POST body follow Meta's
+  documentation and are covered by tests with a fake `fetch`, but have
+  not been run against the live API.
 
 ## Development
 
@@ -249,12 +355,17 @@ follows, `NON_FOLLOWER` is unfollows).
 npm run build && npm test
 ```
 
-The tests use an injected fake `fetch` and synthetic responses: the exact
-requests each tool builds, paging, weekly date validation, the follows
-breakdown, error mapping, account resolution, the expiry checks, atomic 0600 writes, and
-that the token never appears in any tool output, error or `save-token`
-output. One test collects every request made by every tool in the suite
-and checks each was a GET to `https://graph.facebook.com`.
+The tests use an injected fake `fetch`, an instant fake sleep, and
+synthetic responses: the exact requests each tool builds, paging, weekly
+date validation, the follows breakdown, error mapping, account
+resolution, the expiry checks, atomic 0600 writes, the publishing flow
+(every container status, timeouts, failed and unreadable publish
+responses, input limits and their boundaries, caption encoding, dry
+runs), and that the token never appears in any tool output, error or
+`save-token` output. One test collects every request made by every tool
+in the suite and checks that each went to `https://graph.facebook.com`,
+that the read tools sent only GETs, and that only the publish tools sent
+POSTs, only to `/{id}/media` and `/{id}/media_publish`.
 
 ## License
 

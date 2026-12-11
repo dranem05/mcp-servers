@@ -1,7 +1,7 @@
 {
   "name": "@dranem05/instagram-mcp",
   "version": "0.1.0",
-  "description": "Read-only MCP server for Instagram professional accounts: account stats, recent media, stories, media and account insights, and weekly (Mon-Sun) totals",
+  "description": "MCP server for Instagram professional accounts: account stats, recent media, stories, media and account insights, weekly (Mon-Sun) totals, and publishing a feed image or Story",
   "type": "module",
   "main": "dist/index.js",
   "bin": {

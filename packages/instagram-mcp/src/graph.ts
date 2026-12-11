@@ -1,6 +1,8 @@
 // HTTP access to the Instagram API with Unified Login (graph.facebook.com).
-// Every request this package makes goes through graphGet(): it only issues
-// GET requests, and only to https://graph.facebook.com.
+// Every request this package makes goes through graphGet() or graphPost(),
+// and only to https://graph.facebook.com. graphPost() is limited to the two
+// publishing endpoints, /{id}/media and /{id}/media_publish. Neither helper
+// retries a request.
 
 export const GRAPH_HOST = "graph.facebook.com";
 export const DEFAULT_API_VERSION = "v27.0";
@@ -12,12 +14,13 @@ export interface FetchResponseLike {
 }
 
 export interface FetchInit {
-  method: "GET";
+  method: "GET" | "POST";
   // A 3xx fails instead of being followed, so a request can't be sent on
   // to another host.
   redirect: "error";
   signal?: AbortSignal;
   headers?: Record<string, string>;
+  body?: string;
 }
 
 export type FetchLike = (url: string, init: FetchInit) => Promise<FetchResponseLike>;
@@ -49,9 +52,18 @@ export class InstagramApiError extends Error {
   }
 }
 
+// Which permissions a denied call needed: the read tools' or publishing's.
+export type CallScope = "read" | "publish";
+
+const PERMISSION_HINT: Record<CallScope, string> = {
+  read: "Permission denied. The token needs the instagram_basic and instagram_manage_insights permissions.",
+  publish:
+    "Permission denied. Publishing needs the instagram_content_publish permission (with instagram_basic). Add it to the Unified login configuration and generate a new token.",
+};
+
 // Readable hints for Meta error codes. Rate-limit codes per Meta's Graph API
 // error reference; the rest are the common causes for this API's calls.
-function hintFor(code: number | undefined, subcode: number | undefined, message: string): string | undefined {
+function hintFor(code: number | undefined, subcode: number | undefined, message: string, scope: CallScope): string | undefined {
   switch (code) {
     case 4:
       return "Rate limited: the app has made too many calls. Wait a while (typically up to an hour) and retry.";
@@ -64,7 +76,7 @@ function hintFor(code: number | undefined, subcode: number | undefined, message:
     case 190:
       return "The access token is invalid or expired. Generate a new token in the Meta App Dashboard (your app's Unified login configuration > Generate access tokens > Generate token) and save it with instagram-mcp save-token.";
     case 10:
-      return "Permission denied. The token needs the instagram_basic and instagram_manage_insights permissions.";
+      return PERMISSION_HINT[scope];
     case 100:
       if (/metric|breakdown|period|metric_type|timeframe/i.test(message)) {
         return "A metric, breakdown, period, metric_type or timeframe was rejected. Not every metric supports every option, and media metrics depend on the media type (FEED, REELS, STORY).";
@@ -72,7 +84,7 @@ function hintFor(code: number | undefined, subcode: number | undefined, message:
       return "A parameter or field was rejected, or the object id does not exist or is not visible to this token.";
     default:
       if (code !== undefined && code >= 200 && code < 300) {
-        return "Permission denied. The token needs the instagram_basic and instagram_manage_insights permissions.";
+        return PERMISSION_HINT[scope];
       }
       return undefined;
   }
@@ -80,7 +92,7 @@ function hintFor(code: number | undefined, subcode: number | undefined, message:
 
 // Maps a non-2xx response body to a readable error. Meta returns
 // {"error": {"message", "type", "code", "error_subcode", "fbtrace_id"}}.
-export function apiErrorFrom(status: number, body: string, secrets: string[]): InstagramApiError {
+export function apiErrorFrom(status: number, body: string, secrets: string[], scope: CallScope = "read"): InstagramApiError {
   let parsed: any;
   try {
     parsed = JSON.parse(body);
@@ -95,7 +107,7 @@ export function apiErrorFrom(status: number, body: string, secrets: string[]): I
     const label = [code !== undefined ? `code ${code}` : undefined, subcode !== undefined ? `subcode ${subcode}` : undefined]
       .filter(Boolean)
       .join(", ");
-    const hint = hintFor(code, subcode, metaMessage);
+    const hint = hintFor(code, subcode, metaMessage, scope);
     const msg = `Instagram API error (HTTP ${status}${label ? `, ${label}` : ""}): ${metaMessage}${hint ? `\nHint: ${hint}` : ""}`;
     return new InstagramApiError(redact(msg, secrets), status, code, subcode);
   }
@@ -116,21 +128,27 @@ export function buildUrl(version: string, path: string, params: Params = {}): UR
   return url;
 }
 
-// The single request path. Refuses any URL that is not https on
-// graph.facebook.com (including paging cursors returned by the API), sets
-// the token as the access_token query parameter, and never lets the token
-// reach an error message.
-export async function graphGet(fetchFn: FetchLike, url: URL, token: string, timeoutMs = REQUEST_TIMEOUT_MS): Promise<any> {
+function assertGraphHost(url: URL): void {
   if (url.protocol !== "https:" || url.host !== GRAPH_HOST) {
     throw new Error(`Refusing to call ${url.protocol}//${url.host}: only https://${GRAPH_HOST} is allowed.`);
   }
-  const target = new URL(url.toString());
-  target.searchParams.set("access_token", token);
+}
 
+// Sends one request and parses the JSON body. A network error, a non-2xx
+// status and a non-JSON body each throw, with the token redacted from the
+// message. Never retries.
+async function send(
+  fetchFn: FetchLike,
+  target: string,
+  init: Omit<FetchInit, "redirect" | "signal">,
+  token: string,
+  timeoutMs: number,
+  scope: CallScope
+): Promise<any> {
   let res: FetchResponseLike;
   let body: string;
   try {
-    res = await fetchFn(target.toString(), { method: "GET", redirect: "error", signal: AbortSignal.timeout(timeoutMs) });
+    res = await fetchFn(target, { ...init, redirect: "error", signal: AbortSignal.timeout(timeoutMs) });
     body = await res.text();
   } catch (e) {
     const name = (e as any)?.name;
@@ -140,12 +158,65 @@ export async function graphGet(fetchFn: FetchLike, url: URL, token: string, time
     const msg = e instanceof Error ? `${e.message}${(e as any).cause ? ` (${String((e as any).cause)})` : ""}` : String(e);
     throw new Error(redact(`Network error calling ${GRAPH_HOST}: ${msg}`, [token]));
   }
-  if (!res.ok) throw apiErrorFrom(res.status, body, [token]);
+  if (!res.ok) throw apiErrorFrom(res.status, body, [token], scope);
   try {
     return JSON.parse(body);
   } catch {
     throw new Error(`Unexpected non-JSON response from ${GRAPH_HOST}: ${redact(body, [token]).slice(0, 200)}`);
   }
+}
+
+// The read path. Refuses any URL that is not https on graph.facebook.com
+// (including paging cursors returned by the API), sets the token as the
+// access_token query parameter, and never lets the token reach an error
+// message. `scope` picks the permission hint for a denied call.
+export async function graphGet(
+  fetchFn: FetchLike,
+  url: URL,
+  token: string,
+  timeoutMs = REQUEST_TIMEOUT_MS,
+  scope: CallScope = "read"
+): Promise<any> {
+  assertGraphHost(url);
+  const target = new URL(url.toString());
+  target.searchParams.set("access_token", token);
+  return send(fetchFn, target.toString(), { method: "GET" }, token, timeoutMs, scope);
+}
+
+// The only paths a POST may go to: /{version}/{numeric id}/media (create a
+// container) and /{version}/{numeric id}/media_publish (publish it).
+const POST_PATH_RE = /^\/v\d+(?:\.\d+)?\/\d+\/(?:media|media_publish)$/;
+
+// The publishing path. Same host check and redaction as graphGet; refuses
+// any other path and any query string, and sends params and the token
+// form-encoded in the request body, so nothing but the path is in the URL.
+// Sends exactly one request: a caller that sees an error must not assume
+// the request had no effect.
+export async function graphPost(
+  fetchFn: FetchLike,
+  url: URL,
+  params: Params,
+  token: string,
+  timeoutMs = REQUEST_TIMEOUT_MS
+): Promise<any> {
+  assertGraphHost(url);
+  if (url.search !== "" || !POST_PATH_RE.test(url.pathname)) {
+    throw new Error(`Refusing to POST to ${url.pathname}${url.search}: only /{id}/media and /{id}/media_publish are allowed, with no query string.`);
+  }
+  const form = new URLSearchParams();
+  for (const [k, v] of Object.entries(params)) {
+    if (k === "access_token") throw new Error("access_token is set by graphPost, not passed as a parameter.");
+    if (v !== undefined && v !== "") form.set(k, String(v));
+  }
+  form.set("access_token", token);
+  return send(
+    fetchFn,
+    url.toString(),
+    { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded;charset=UTF-8" }, body: form.toString() },
+    token,
+    timeoutMs,
+    "publish"
+  );
 }
 
 // Follows paging.next cursors until `max` items are collected, there is no

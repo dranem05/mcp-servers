@@ -1,5 +1,5 @@
-// Test support: a fake fetch that records every request and answers from a
-// route table keyed by URL path.
+// Test support: a fake fetch that records every request (method, URL and,
+// for a POST, its headers and body) and answers from a route table.
 import { FetchLike } from "./graph.js";
 
 export interface RecordedCall {
@@ -7,16 +7,28 @@ export interface RecordedCall {
   redirect: string;
   hasSignal: boolean;
   url: URL;
+  headers?: Record<string, string>;
+  // The raw request body, and the same body decoded as a form.
+  body?: string;
+  form?: URLSearchParams;
 }
 
-export type Route = (url: URL) => { status?: number; body: unknown } | undefined;
+export type Route = (url: URL, call: RecordedCall) => { status?: number; body: unknown } | undefined;
 
 export function fakeFetch(route: Route): { fetch: FetchLike; calls: RecordedCall[] } {
   const calls: RecordedCall[] = [];
   const fetch: FetchLike = async (rawUrl, init) => {
     const url = new URL(rawUrl);
-    calls.push({ method: init.method, redirect: init.redirect, hasSignal: init.signal instanceof AbortSignal, url });
-    const res = route(url) ?? { status: 404, body: { error: { message: `no fake route for ${url.pathname}`, code: 803 } } };
+    const call: RecordedCall = {
+      method: init.method,
+      redirect: init.redirect,
+      hasSignal: init.signal instanceof AbortSignal,
+      url,
+      ...(init.headers ? { headers: init.headers } : {}),
+      ...(init.body !== undefined ? { body: init.body, form: new URLSearchParams(init.body) } : {}),
+    };
+    calls.push(call);
+    const res = route(url, call) ?? { status: 404, body: { error: { message: `no fake route for ${url.pathname}`, code: 803 } } };
     const status = res.status ?? 200;
     const text = typeof res.body === "string" ? res.body : JSON.stringify(res.body);
     return { ok: status >= 200 && status < 300, status, text: async () => text };
