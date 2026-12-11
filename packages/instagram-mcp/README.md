@@ -2,21 +2,20 @@
 
 Read-only MCP server for Instagram professional accounts (Business or
 Creator), using the
-[Instagram API with Instagram Login](https://developers.facebook.com/docs/instagram-platform/instagram-api-with-instagram-login)
-on `graph.instagram.com`: account stats, recent media, live stories,
+[Instagram API with Unified Login](https://developers.facebook.com/documentation/instagram-platform/instagram-api-with-unified-login/get-started)
+on `graph.facebook.com`: account stats, recent media, live stories,
 media and account insights, and weekly Monday-based totals.
 
-Every request is a GET to `https://graph.instagram.com`. The server has no
-tool that posts, edits, comments or deletes; the only call that is not a
-data read is the token refresh, which is also a GET. Redirects are not
-followed, and a request with no response after 30 seconds is aborted.
-Tool errors come back flagged `isError`.
+Every request is a GET to `https://graph.facebook.com`. The server has no
+tool that posts, edits, comments or deletes. Redirects are not followed,
+and a request with no response after 30 seconds is aborted. Tool errors
+come back flagged `isError`.
 
 ## Tools
 
 | Tool | What it does |
 |---|---|
-| `instagram_account` | Username, user_id, followers_count and media_count for the authorized account, plus when the stored token expires. Also the quickest "which account am I authorized as?" check. |
+| `instagram_account` | user_id, username, followers_count and media_count for the account the token reads, plus when the stored token expires (`null` when no expiry is known). Also the quickest "which account am I reading?" check. |
 | `instagram_recent_media` | Recent posts and reels, newest first: id, permalink, timestamp, media_type, media_product_type and caption (truncated to 200 characters). Params: `since`, `until` (YYYY-MM-DD, ISO 8601 with a timezone, or unix seconds), `limit` (default 10, max 100), `include_caption` (default true). Follows the API's paging cursors. Stories are not in this list. |
 | `instagram_stories` | Stories live right now (stories last 24 hours): id, permalink when present, timestamp, media_type. |
 | `instagram_media_insights` | Insights for one post, reel or story. Params: `media_id`, `metrics` (optional). With no metrics, it reads the media's `media_product_type` and requests a default set: `views, reach, likes, comments, shares, saved, total_interactions` for FEED and REELS (and when the type is unknown), `views, reach, replies, shares, total_interactions` for STORY. |
@@ -55,23 +54,33 @@ calling the API; use `views`.
 
 ## Setup
 
-### 1. Meta app and token
+### 1. Meta app, configuration and token
 
 You need an Instagram professional account (Business or Creator) and a
-Meta developer account.
+Meta Business app **owned by a business portfolio**. A Facebook Page is not
+required.
 
-1. In the [Meta App Dashboard](https://developers.facebook.com/apps), create
-   an app of type **Business**.
-2. Add the **Instagram** product and choose **API setup with Instagram
-   login**.
-3. Under "Generate access tokens", add your Instagram professional account
-   (you sign in to Instagram and accept the permissions). The account must
-   be one you own and add to the app yourself; for that case no App Review
-   is needed.
-4. The permissions this server needs are `instagram_business_basic` and
-   `instagram_business_manage_insights`.
-5. Click **Generate token** next to the account and copy the token. It is a
-   long-lived token, valid for 60 days.
+1. In the [Meta App Dashboard](https://developers.facebook.com/apps), open
+   your app and go to **Use cases > Manage messaging & content on
+   Instagram > Customize > API setup with Unified login**. (It may also
+   appear in the sidebar under Instagram.)
+2. **Create new configuration.** Keep `instagram_basic`, add
+   `instagram_manage_insights`, and remove the other permissions; this
+   server only reads.
+   - `instagram_basic`: profile and media.
+   - `instagram_manage_insights`: account and media insights.
+3. Choose the **token expiration**. "Never" is one of the options. Note
+   the date if you pick one that expires.
+4. **Use this configuration.** It asks for a redirect URL, which must be
+   HTTPS.
+5. Under **Generate access tokens**, click **Add account** and sign in to
+   the Instagram account. If Instagram shows a tester invite, accept it on
+   Instagram's website: Settings > Website permissions > Apps and websites
+   > Tester Invites.
+6. Click **Generate token**. The token is a Business Integration System
+   User access token that belongs to the business portfolio, not to the
+   person who logged in. **It is shown once**: store it in a password
+   manager.
 
 ### 2. Save the token
 
@@ -80,6 +89,8 @@ never appears in your shell history:
 
 ```bash
 pbpaste | instagram-mcp save-token --slug mine
+# token that expires: add --expires-at with the date the configuration gave it
+pbpaste | instagram-mcp save-token --slug mine --expires-at 2026-03-06
 # or: pbpaste | node /path/to/instagram-mcp/dist/index.js save-token --slug mine
 ```
 
@@ -87,23 +98,36 @@ On Linux, use `xclip -o -selection clipboard` or `wl-paste` in place of
 `pbpaste`. Running `save-token` with no pipe lets you paste the token and
 press Ctrl-D.
 
-`save-token` calls `/me` to check the token, then writes
-`~/.config/instagram-mcp/instagram-<slug>-credentials.json` with mode 0600:
+`save-token` checks the token by calling
+`/me/assigned_instagram_accounts?fields=id,username`. With Unified login,
+`/me` is the business's system user, not the Instagram account; each
+assigned account's `id` is the professional account id the tools use.
+
+- **One account:** it is recorded.
+- **Several:** pass `--account <username-or-id>` to choose; the error
+  lists the usernames.
+- **None:** the account is not assigned to this app's configuration; add
+  it under Generate access tokens > Add account and generate a new token.
+
+`--expires-at` takes `YYYY-MM-DD` (00:00 UTC that day) or an ISO 8601
+date-time with a timezone. Leave it out for a token that never expires.
+
+It writes `~/.config/instagram-mcp/instagram-<slug>-credentials.json` with
+mode 0600:
 
 ```json
 {
   "access_token": "...",
   "obtained_at": "2026-01-05T12:00:00.000Z",
-  "expires_at": "2026-03-06T12:00:00.000Z",
+  "expires_at": null,
   "user_id": "17841400000000001",
   "username": "example_account"
 }
 ```
 
-It prints only the username and the expiry date. The slug is any name you
+and prints only the username and the expiry. The slug is any name you
 choose from letters, digits, `_` and `-`; it lets one machine hold tokens
-for several accounts. Pass
-`--token-dir <dir>` to use another directory.
+for several accounts. Pass `--token-dir <dir>` to use another directory.
 
 ### 3. Build and run
 
@@ -139,33 +163,25 @@ Options: `--token-dir <dir>` (default `~/.config/instagram-mcp`) and
 `--api-version <version>` (default `v27.0`). The server starts before a
 token has been saved; tool calls report what is missing and the command
 that fixes it. The credentials file is read on each call, so a newly saved
-token takes effect without a restart.
+token takes effect without a restart. If the file has no `user_id`, the
+server looks the account up the same way `save-token` does, and asks you
+to re-run `save-token --account` when the token can read several.
 
-## Token refresh
+## Token expiry
 
-Before an API call, the server checks the stored token:
+Whether the token expires depends on the expiration chosen in the Unified
+login configuration. The server does not refresh tokens.
 
-- **At least 24 hours old and expiring within 45 days:** it calls
-  `GET https://graph.instagram.com/refresh_access_token?grant_type=ig_refresh_token`
-  and writes the new token atomically, with `obtained_at` set to now and
-  `expires_at` to now plus the returned `expires_in` (60 days). Meta only
-  refreshes a token that is at least 24 hours old and not yet expired.
-- **Refresh fails:** the current token keeps being used, and the tool
-  result carries a `warnings` entry saying so. The server waits an hour
-  before trying to refresh again.
-- **Refresh works but saving fails:** the refreshed token is used, the
-  result warns that it could not be saved, and the save is retried on the
-  next call.
-- **A token is saved during a refresh:** if `save-token` replaced the file
-  while a refresh was in flight, the file is kept and its token is used.
-- **Expired:** an expired token cannot be refreshed. Tool calls return an
-  error telling you to generate a new token in the App Dashboard and run
-  `save-token` again.
+- **`expires_at` is null:** no expiry checks.
+- **Fewer than 14 days left:** tools still work, and each result carries a
+  `warnings` entry with the date and the steps to replace the token.
+- **Past `expires_at`:** tool calls return an error: generate a new token
+  in the App Dashboard and run `save-token` again.
+- **Meta rejects the token** (error code 190) at any time: the error says
+  the token is invalid or expired and to generate a new one.
 
-So the token renews itself as long as some tool is called at least once
-in the 45 days before it expires. The token is never written to a tool result, an error
-or a log line; any echo of it in an API error message is replaced with
-`[redacted]`.
+The token is never written to a tool result, an error or a log line; any
+echo of it in an API response or error is replaced with `[redacted]`.
 
 ## Known limits
 
@@ -190,6 +206,9 @@ or a log line; any echo of it in an API error message is replaced with
 These come from reading Meta's documentation, not from a live account, and
 are kept easy to adjust:
 
+- **Account insights, stories and metric names under Unified login.** The
+  metric names are assumed to match the ones listed above; `/{ig-user-id}/stories`
+  is unconfirmed. If Meta rejects a call, the tool returns Meta's message.
 - **Day boundary timezone.** Weekly and date-only `since`/`until` values
   use UTC days: `since` is 00:00:00 UTC on the first day and `until` is
   23:59:59 UTC on the last. The timezone Meta uses for its daily buckets is
@@ -200,11 +219,10 @@ are kept easy to adjust:
 - **`follow_type` values.** The weekly split reads `FOLLOWER` as follows
   and `NON_FOLLOWER` as unfollows; any other value is reported under
   `other` and not counted.
-- **Response field names** for `/me` (`user_id`, `followers_count`,
-  `media_count`) and media (`media_product_type`, `permalink`). Fields
-  Meta does not return are left out rather than treated as errors.
-- **`/{ig-user-id}/stories`** with an Instagram Login token. If Meta
-  rejects it, the tool returns Meta's error message.
+- **Response field names** for the account (`username`,
+  `followers_count`, `media_count`) and media (`media_product_type`,
+  `permalink`). Fields Meta does not return are left out rather than
+  treated as errors.
 - **Default STORY metric set** (`views, reach, replies, shares,
   total_interactions`).
 - **Range length:** Meta may cap how long a `since`..`until` range can be
@@ -219,10 +237,10 @@ npm run build && npm test
 
 The tests use an injected fake `fetch` and synthetic responses: the exact
 requests each tool builds, paging, weekly date validation, the follows
-breakdown, error mapping, the refresh decision, atomic 0600 writes, and
+breakdown, error mapping, account resolution, the expiry checks, atomic 0600 writes, and
 that the token never appears in any tool output, error or `save-token`
 output. One test collects every request made by every tool in the suite
-and checks each was a GET to `https://graph.instagram.com`.
+and checks each was a GET to `https://graph.facebook.com`.
 
 ## License
 
