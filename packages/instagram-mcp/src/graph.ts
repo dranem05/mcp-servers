@@ -1,8 +1,8 @@
-// HTTP access to the Instagram API with Instagram Login (graph.instagram.com).
+// HTTP access to the Instagram API with Unified Login (graph.facebook.com).
 // Every request this package makes goes through graphGet(): it only issues
-// GET requests, and only to https://graph.instagram.com.
+// GET requests, and only to https://graph.facebook.com.
 
-export const GRAPH_HOST = "graph.instagram.com";
+export const GRAPH_HOST = "graph.facebook.com";
 export const DEFAULT_API_VERSION = "v27.0";
 
 export interface FetchResponseLike {
@@ -64,7 +64,7 @@ function hintFor(code: number | undefined, subcode: number | undefined, message:
     case 190:
       return "The access token is invalid or expired. Generate a new token in the Meta App Dashboard, then run `instagram-mcp save-token --slug <slug>` with the token on stdin.";
     case 10:
-      return "Permission denied. The token needs the instagram_business_basic and instagram_business_manage_insights permissions.";
+      return "Permission denied. The token needs the instagram_basic and instagram_manage_insights permissions.";
     case 100:
       if (/metric|breakdown|period|metric_type|timeframe/i.test(message)) {
         return "A metric, breakdown, period, metric_type or timeframe was rejected. Not every metric supports every option, and media metrics depend on the media type (FEED, REELS, STORY).";
@@ -72,7 +72,7 @@ function hintFor(code: number | undefined, subcode: number | undefined, message:
       return "A parameter or field was rejected, or the object id does not exist or is not visible to this token.";
     default:
       if (code !== undefined && code >= 200 && code < 300) {
-        return "Permission denied. The token needs the instagram_business_basic and instagram_business_manage_insights permissions.";
+        return "Permission denied. The token needs the instagram_basic and instagram_manage_insights permissions.";
       }
       return undefined;
   }
@@ -107,11 +107,9 @@ export function apiErrorFrom(status: number, body: string, secrets: string[]): I
 
 export type Params = Record<string, string | number | undefined>;
 
-// Builds a graph.instagram.com URL. `version` is omitted for unversioned
-// endpoints such as refresh_access_token.
-export function buildUrl(version: string | undefined, path: string, params: Params = {}): URL {
+export function buildUrl(version: string, path: string, params: Params = {}): URL {
   const clean = path.replace(/^\/+/, "");
-  const url = new URL(`https://${GRAPH_HOST}/${version ? `${version}/` : ""}${clean}`);
+  const url = new URL(`https://${GRAPH_HOST}/${version}/${clean}`);
   for (const [k, v] of Object.entries(params)) {
     if (v !== undefined && v !== "") url.searchParams.set(k, String(v));
   }
@@ -119,7 +117,7 @@ export function buildUrl(version: string | undefined, path: string, params: Para
 }
 
 // The single request path. Refuses any URL that is not https on
-// graph.instagram.com (including paging cursors returned by the API), sets
+// graph.facebook.com (including paging cursors returned by the API), sets
 // the token as the access_token query parameter, and never lets the token
 // reach an error message.
 export async function graphGet(fetchFn: FetchLike, url: URL, token: string, timeoutMs = REQUEST_TIMEOUT_MS): Promise<any> {

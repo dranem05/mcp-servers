@@ -5,8 +5,7 @@ import { FAKE_TOKEN, fakeFetch } from "./testing.js";
 
 test("buildUrl pins the version, host and params, and drops empty params", () => {
   const u = buildUrl(DEFAULT_API_VERSION, "/me", { fields: "user_id,username", since: undefined, until: "" });
-  assert.equal(u.toString(), "https://graph.instagram.com/v27.0/me?fields=user_id%2Cusername");
-  assert.equal(buildUrl(undefined, "refresh_access_token").pathname, "/refresh_access_token");
+  assert.equal(u.toString(), "https://graph.facebook.com/v27.0/me?fields=user_id%2Cusername");
 });
 
 test("graphGet issues a GET with the token as access_token", async () => {
@@ -15,16 +14,17 @@ test("graphGet issues a GET with the token as access_token", async () => {
   assert.deepEqual(body, { ok: true });
   assert.equal(calls.length, 1);
   assert.equal(calls[0].method, "GET");
-  assert.equal(calls[0].url.host, "graph.instagram.com");
+  assert.equal(calls[0].url.host, "graph.facebook.com");
   assert.equal(calls[0].url.searchParams.get("access_token"), FAKE_TOKEN);
   assert.equal(calls[0].redirect, "error");
   assert.equal(calls[0].hasSignal, true);
 });
 
-test("graphGet refuses any host other than graph.instagram.com, and plain http", async () => {
+test("graphGet refuses any host other than graph.facebook.com, and plain http", async () => {
   const { fetch, calls } = fakeFetch(() => ({ body: {} }));
-  await assert.rejects(graphGet(fetch, new URL("https://graph.facebook.com/v27.0/me"), FAKE_TOKEN), /only https:\/\/graph\.instagram\.com/);
-  await assert.rejects(graphGet(fetch, new URL("http://graph.instagram.com/v27.0/me"), FAKE_TOKEN), /only https/);
+  await assert.rejects(graphGet(fetch, new URL("https://graph.instagram.com/v27.0/me"), FAKE_TOKEN), /only https:\/\/graph\.facebook\.com/);
+  await assert.rejects(graphGet(fetch, new URL("http://graph.facebook.com/v27.0/me"), FAKE_TOKEN), /only https/);
+  await assert.rejects(graphGet(fetch, new URL("https://graph.facebook.com.example.com/v27.0/me"), FAKE_TOKEN), /only https/);
   assert.equal(calls.length, 0);
 });
 
@@ -86,8 +86,8 @@ test("the token never appears in a non-JSON error body or a network error", asyn
 
 test("graphGetPaged follows paging.next until the limit, and reports more available", async () => {
   const pages: Record<string, unknown> = {
-    "": { data: [{ id: "1" }, { id: "2" }], paging: { next: "https://graph.instagram.com/v27.0/17841400000000001/media?after=A" } },
-    A: { data: [{ id: "3" }, { id: "4" }], paging: { next: "https://graph.instagram.com/v27.0/17841400000000001/media?after=B" } },
+    "": { data: [{ id: "1" }, { id: "2" }], paging: { next: "https://graph.facebook.com/v27.0/17841400000000001/media?after=A" } },
+    A: { data: [{ id: "3" }, { id: "4" }], paging: { next: "https://graph.facebook.com/v27.0/17841400000000001/media?after=B" } },
     B: { data: [{ id: "5" }] },
   };
   const { fetch, calls } = fakeFetch((u) => ({ body: pages[u.searchParams.get("after") ?? ""] }));
@@ -148,6 +148,13 @@ test("a request with no response is aborted after the timeout with a readable er
   const err = await graphGet(hanging, buildUrl("v27.0", "me"), FAKE_TOKEN, 50).catch((e) => e);
   assert.ok(aborted, "the fetch should have been aborted through its signal");
   assert.ok(Date.now() - started < 5000);
-  assert.match(err.message, /Network error calling graph\.instagram\.com: no response within 0\.05s/);
+  assert.match(err.message, /Network error calling graph\.facebook\.com: no response within 0\.05s/);
   assert.ok(!err.message.includes(FAKE_TOKEN));
+});
+
+test("permission errors name the Unified login permissions", () => {
+  for (const code of [10, 200]) {
+    const e = apiErrorFrom(403, JSON.stringify({ error: { message: "(#10) Application does not have permission for this action", code } }), []);
+    assert.match(e.message, /instagram_basic and instagram_manage_insights/);
+  }
 });

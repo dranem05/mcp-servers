@@ -24,8 +24,9 @@ export function fakeFetch(route: Route): { fetch: FetchLike; calls: RecordedCall
   return { fetch, calls };
 }
 
-export const FAKE_TOKEN = "IGAAfaketoken0000000000000000000000000000000000";
-export const FAKE_TOKEN_2 = "IGAAfaketokenrefreshed11111111111111111111111111";
-export const FAKE_TOKEN_3 = "IGAAfaketokensavedmeanwhile222222222222222222222";
+export const FAKE_TOKEN = "EAAfaketoken000000000000000000000000000000000000";
+export const FAKE_TOKEN_2 = "EAAfaketokensecond1111111111111111111111111111111";
 export const FAKE_USER_ID = "17841400000000001";
 export const FAKE_USERNAME = "example_account";
+export const FAKE_USER_ID_2 = "17841400000000002";
+export const FAKE_USERNAME_2 = "example_second";
