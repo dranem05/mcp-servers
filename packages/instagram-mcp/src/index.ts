@@ -15,6 +15,8 @@ interface CommonOpts {
   slug?: string;
   tokenDir: string;
   apiVersion: string;
+  account?: string;
+  expiresAt?: string;
 }
 
 // Exits with a usage error unless the slug is present and well formed.
@@ -58,14 +60,24 @@ program
 
 program
   .command("save-token")
-  .description("Read a long-lived access token from stdin, validate it, and store it (e.g. pbpaste | instagram-mcp save-token --slug mine)")
+  .description("Read an access token from stdin, check which Instagram account it reads, and store it (e.g. pbpaste | instagram-mcp save-token --slug mine)")
   .requiredOption("--slug <slug>", "Account slug (names the credentials file)")
+  .option("--account <username-or-id>", "Which Instagram account to use, when the token can read more than one")
+  .option("--expires-at <date>", "When the token expires (YYYY-MM-DD or ISO 8601); leave out if it never expires")
   .option("--token-dir <dir>", "Directory for credentials files", DEFAULT_TOKEN_DIR)
   .option("--api-version <version>", "Graph API version", DEFAULT_API_VERSION)
   .action(async (opts: CommonOpts) => {
     const slug = checkSlug(opts.slug);
     process.exitCode = await runSaveToken(
-      { slug, tokenDir: opts.tokenDir, apiVersion: opts.apiVersion, fetch: realFetch, now: () => new Date() },
+      {
+        slug,
+        tokenDir: opts.tokenDir,
+        apiVersion: opts.apiVersion,
+        account: opts.account,
+        expiresAt: opts.expiresAt,
+        fetch: realFetch,
+        now: () => new Date(),
+      },
       {
         stdin: process.stdin,
         out: (line) => process.stdout.write(`${line}\n`),

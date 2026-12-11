@@ -1,6 +1,7 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
-import { TokenManager } from "./credentials.js";
+import { expiryStatus, saveTokenCommand, TokenManager } from "./credentials.js";
+import { chooseAccount, listAssignedAccounts } from "./accounts.js";
 import { buildUrl, FetchLike, graphGet, graphGetPaged, Params, redact } from "./graph.js";
 import { resolveWeeklyRange, toUnix, withinLagWindow } from "./dates.js";
 import {
@@ -45,7 +46,6 @@ export function createServer(ctx: ServerContext): McpServer {
     slug: ctx.slug,
     tokenDir: ctx.tokenDir,
     tokenDirIsDefault: ctx.tokenDirIsDefault,
-    fetch: ctx.fetch,
     now: ctx.now,
   });
 
@@ -66,38 +66,36 @@ export function createServer(ctx: ServerContext): McpServer {
 
   const url = (path: string, params?: Params) => buildUrl(ctx.apiVersion, path, params);
 
-  // The professional account id for /{ig-user-id}/... edges: recorded in the
-  // credentials file by save-token, else looked up via /me. Only user_id
-  // will do: /me's `id` is an app-scoped id, not the account id.
+  // The professional account id for /{ig-user-id}/... paths: recorded in
+  // the credentials file by save-token, else looked up from the accounts
+  // assigned to the token (an error if there are several to choose from).
   async function userId(token: string, recorded?: string): Promise<string> {
     if (recorded) return recorded;
-    const me = await graphGet(ctx.fetch, url("me", { fields: "user_id" }), token);
-    if (me?.user_id === undefined || me?.user_id === null || me?.user_id === "") {
-      throw new Error(
-        "Could not determine the Instagram professional account id: /me returned no user_id. Check that the token was generated for an Instagram professional account under API setup with Instagram login."
-      );
-    }
-    return String(me.user_id);
+    const accounts = await listAssignedAccounts(ctx.fetch, ctx.apiVersion, token);
+    const choose = `re-run save-token with --account <username-or-id> to record which one to use: ${saveTokenCommand(ctx.slug, ctx.tokenDirIsDefault ? undefined : ctx.tokenDir)} --account <username-or-id>`;
+    return chooseAccount(accounts, undefined, choose).id;
   }
 
   server.tool(
     "instagram_account",
-    "The authorized Instagram professional account: username, user_id, followers_count, media_count, and when the stored access token expires. Fields Meta does not return are left out.",
+    "The Instagram professional account this token reads: user_id, username, followers_count, media_count, and when the stored access token expires (null when no expiry is known). Fields Meta does not return are left out.",
     {},
     async () => {
       try {
-        const { creds, warnings } = await tokens.get();
-        const me = await graphGet(
+        const { creds, warnings } = tokens.get();
+        const id = await userId(creds.access_token, creds.user_id);
+        const account = await graphGet(
           ctx.fetch,
-          url("me", { fields: "user_id,username,followers_count,media_count" }),
+          url(id, { fields: "id,username,followers_count,media_count" }),
           creds.access_token
         );
-        const daysLeft = Math.floor((Date.parse(creds.expires_at) - ctx.now().getTime()) / 86_400_000);
+        const expiry = expiryStatus(creds, ctx.now());
         return withWarnings(
           {
-            ...pick(me, ["username", "user_id", "followers_count", "media_count"]),
+            user_id: account?.id !== undefined ? String(account.id) : id,
+            ...pick(account, ["username", "followers_count", "media_count"]),
             tokenExpiresAt: creds.expires_at,
-            tokenDaysRemaining: daysLeft,
+            ...("daysLeft" in expiry ? { tokenDaysRemaining: expiry.daysLeft } : {}),
           },
           warnings
         );
@@ -128,7 +126,7 @@ export function createServer(ctx: ServerContext): McpServer {
           since: since !== undefined ? toUnix("since", since, "start") : undefined,
           until: until !== undefined ? toUnix("until", until, "end") : undefined,
         };
-        const { creds, warnings } = await tokens.get();
+        const { creds, warnings } = tokens.get();
         const id = await userId(creds.access_token, creds.user_id);
         const { items, truncated } = await graphGetPaged(ctx.fetch, url(`${id}/media`, params), creds.access_token, max);
         const media = items.map((m) => {
@@ -149,7 +147,7 @@ export function createServer(ctx: ServerContext): McpServer {
     {},
     async () => {
       try {
-        const { creds, warnings } = await tokens.get();
+        const { creds, warnings } = tokens.get();
         const id = await userId(creds.access_token, creds.user_id);
         const { items } = await graphGetPaged(
           ctx.fetch,
@@ -177,7 +175,7 @@ export function createServer(ctx: ServerContext): McpServer {
     async ({ media_id, metrics }) => {
       try {
         if (metrics) assertNoDeprecatedMetrics(metrics);
-        const { creds, warnings } = await tokens.get();
+        const { creds, warnings } = tokens.get();
         let productType: string | undefined;
         let chosen = metrics;
         if (!chosen) {
@@ -235,7 +233,7 @@ export function createServer(ctx: ServerContext): McpServer {
           breakdown,
           timeframe,
         };
-        const { creds, warnings } = await tokens.get();
+        const { creds, warnings } = tokens.get();
         const id = await userId(creds.access_token, creds.user_id);
         const body = await graphGet(
           ctx.fetch,
@@ -278,7 +276,7 @@ export function createServer(ctx: ServerContext): McpServer {
       try {
         const now = ctx.now();
         const range = resolveWeeklyRange(startMonday, endDate, now);
-        const { creds, warnings } = await tokens.get();
+        const { creds, warnings } = tokens.get();
         const id = await userId(creds.access_token, creds.user_id);
         const common = { period: "day", metric_type: "total_value", since: range.since, until: range.until };
 

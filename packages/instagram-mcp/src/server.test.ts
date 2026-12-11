@@ -7,7 +7,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { createServer } from "./server.js";
 import { credentialsPath, writeCredentialsAtomic } from "./credentials.js";
-import { FAKE_TOKEN, FAKE_USER_ID, FAKE_USERNAME, fakeFetch, RecordedCall, Route } from "./testing.js";
+import { FAKE_TOKEN, FAKE_USER_ID, FAKE_USER_ID_2, FAKE_USERNAME, FAKE_USERNAME_2, fakeFetch, RecordedCall, Route } from "./testing.js";
 
 // Drives every tool through an MCP client against a fake fetch, checking the
 // exact requests each tool builds and that the token never reaches output.
@@ -21,13 +21,15 @@ const DAY = 86_400_000;
 const allCalls: RecordedCall[] = [];
 const allOutputs: string[] = [];
 
-function tokenDir(withCreds: boolean, opts: { userId?: boolean } = {}): string {
+// expiresInDays: undefined gives 59 days; null gives no known expiry.
+function tokenDir(withCreds: boolean, opts: { userId?: boolean; expiresInDays?: number | null } = {}): string {
   const dir = join(root, `t${n++}`);
   if (withCreds) {
+    const days = opts.expiresInDays === undefined ? 59 : opts.expiresInDays;
     writeCredentialsAtomic(credentialsPath(dir, "test"), {
       access_token: FAKE_TOKEN,
       obtained_at: new Date(NOW.getTime() - DAY).toISOString(),
-      expires_at: new Date(NOW.getTime() + 59 * DAY).toISOString(),
+      expires_at: days === null ? null : new Date(NOW.getTime() + days * DAY).toISOString(),
       ...(opts.userId === false ? {} : { user_id: FAKE_USER_ID }),
       username: FAKE_USERNAME,
     });
@@ -75,13 +77,14 @@ test("tools are all registered and the server starts without credentials", async
   await h.close();
 });
 
-test("instagram_account requests /me with the account fields and adds token expiry", async () => {
+test("instagram_account reads the recorded account id, not /me, and adds token expiry", async () => {
   const h = await harness((u) =>
-    u.pathname === "/v27.0/me" ? { body: { user_id: FAKE_USER_ID, username: FAKE_USERNAME, followers_count: 321, id: "999" } } : undefined
+    u.pathname === `/v27.0/${FAKE_USER_ID}` ? { body: { id: FAKE_USER_ID, username: FAKE_USERNAME, followers_count: 321 } } : undefined
   );
   const { json, calls } = await h.call("instagram_account");
   assert.equal(calls.length, 1);
-  assert.equal(p(calls[0], "fields"), "user_id,username,followers_count,media_count");
+  assert.equal(calls[0].url.pathname, `/v27.0/${FAKE_USER_ID}`);
+  assert.equal(p(calls[0], "fields"), "id,username,followers_count,media_count");
   assert.deepEqual(Object.keys(json).sort(), ["followers_count", "tokenDaysRemaining", "tokenExpiresAt", "user_id", "username"]);
   assert.equal(json.followers_count, 321);
   assert.equal(json.tokenDaysRemaining, 59);
@@ -98,7 +101,7 @@ test("instagram_recent_media builds fields/limit/since/until, follows paging and
           data: [
             { id: "18000000000000001", caption: long, media_type: "IMAGE", media_product_type: "FEED", permalink: "https://www.instagram.com/p/AAA/", timestamp: "2026-06-20T10:00:00+0000" },
           ],
-          paging: { next: `https://graph.instagram.com/v27.0/${FAKE_USER_ID}/media?after=CUR&limit=2` },
+          paging: { next: `https://graph.facebook.com/v27.0/${FAKE_USER_ID}/media?after=CUR&limit=2` },
         },
       };
     }
@@ -128,15 +131,71 @@ test("instagram_recent_media without captions does not request them, and default
   await h.close();
 });
 
-test("instagram_recent_media looks up user_id via /me when the credentials lack it", async () => {
+const assignedRoute = (accounts: Array<{ id: string; username?: string }>): Route => (u) => {
+  if (u.pathname === "/v27.0/me/assigned_instagram_accounts") return { body: { data: accounts } };
+  if (u.pathname.endsWith("/media")) return { body: { data: [] } };
+  return undefined;
+};
+
+test("without a recorded id, the only assigned account is looked up and used", async () => {
+  const h = await harness(assignedRoute([{ id: FAKE_USER_ID, username: FAKE_USERNAME }]), tokenDir(true, { userId: false }));
+  const { calls, isError } = await h.call("instagram_recent_media");
+  assert.equal(isError, false);
+  assert.deepEqual(calls.map((c) => c.url.pathname), ["/v27.0/me/assigned_instagram_accounts", `/v27.0/${FAKE_USER_ID}/media`]);
+  assert.equal(p(calls[0], "fields"), "id,username");
+  await h.close();
+});
+
+test("without a recorded id, several assigned accounts is an error naming them and --account", async () => {
   const h = await harness(
-    (u) =>
-      u.pathname === "/v27.0/me" ? { body: { user_id: FAKE_USER_ID } } : u.pathname.endsWith("/media") ? { body: { data: [] } } : undefined,
+    assignedRoute([
+      { id: FAKE_USER_ID, username: FAKE_USERNAME },
+      { id: FAKE_USER_ID_2, username: FAKE_USERNAME_2 },
+    ]),
     tokenDir(true, { userId: false })
   );
-  const { calls } = await h.call("instagram_recent_media");
-  assert.deepEqual(calls.map((c) => c.url.pathname), ["/v27.0/me", `/v27.0/${FAKE_USER_ID}/media`]);
-  assert.equal(p(calls[0], "fields"), "user_id");
+  const { json, calls, isError } = await h.call("instagram_recent_media");
+  assert.equal(isError, true);
+  assert.match(json.error, new RegExp(`${FAKE_USERNAME}, ${FAKE_USERNAME_2}`));
+  assert.match(json.error, /save-token .* --account <username-or-id>/);
+  assert.equal(calls.length, 1);
+  await h.close();
+});
+
+test("without a recorded id, no assigned account is a clear error", async () => {
+  const h = await harness(assignedRoute([]), tokenDir(true, { userId: false }));
+  const { json, calls, isError } = await h.call("instagram_account");
+  assert.equal(isError, true);
+  assert.match(json.error, /No Instagram professional account is assigned/);
+  assert.equal(calls.length, 1);
+  await h.close();
+});
+
+test("no known expiry: tokenExpiresAt is null and nothing warns", async () => {
+  const h = await harness((u) => (u.pathname === `/v27.0/${FAKE_USER_ID}` ? { body: { id: FAKE_USER_ID } } : undefined), tokenDir(true, { expiresInDays: null }));
+  const { json } = await h.call("instagram_account");
+  assert.equal(json.tokenExpiresAt, null);
+  assert.equal(json.tokenDaysRemaining, undefined);
+  assert.equal(json.warnings, undefined);
+  await h.close();
+});
+
+test("under 14 days to expiry: tools still work and carry a warning", async () => {
+  const h = await harness((u) => (u.pathname.endsWith("/media") ? { body: { data: [] } } : undefined), tokenDir(true, { expiresInDays: 5 }));
+  const { json, isError } = await h.call("instagram_recent_media");
+  assert.equal(isError, false);
+  assert.equal(json.warnings.length, 1);
+  assert.match(json.warnings[0], /5 days left/);
+  await h.close();
+});
+
+test("past the recorded expiry: an actionable error and no API call", async () => {
+  const h = await harness(() => ({ body: {} }), tokenDir(true, { expiresInDays: -1 }));
+  const { json, calls, isError } = await h.call("instagram_weekly_metrics", { startMonday: "2026-06-15" });
+  assert.equal(isError, true);
+  assert.match(json.error, /has passed/);
+  assert.match(json.error, /save-token/);
+  assert.equal(calls.length, 0);
   await h.close();
 });
 
@@ -325,7 +384,7 @@ test("a Meta error that echoes the token is redacted in tool output", async () =
 });
 
 test("errors are flagged isError; successes are not", async () => {
-  const h = await harness((u) => (u.pathname === "/v27.0/me" ? { body: { username: FAKE_USERNAME } } : undefined));
+  const h = await harness((u) => (u.pathname === `/v27.0/${FAKE_USER_ID}` ? { body: { username: FAKE_USERNAME } } : undefined));
   const ok = await h.call("instagram_account");
   assert.equal(ok.isError, false);
   const bad = await h.call("instagram_weekly_metrics", { startMonday: "2026-06-16" });
@@ -335,7 +394,7 @@ test("errors are flagged isError; successes are not", async () => {
 
 test("a successful response that echoes the token comes back redacted", async () => {
   const h = await harness((u) => {
-    if (u.pathname === "/v27.0/me") return { body: { user_id: FAKE_USER_ID, username: `user_${FAKE_TOKEN}` } };
+    if (u.pathname === `/v27.0/${FAKE_USER_ID}`) return { body: { id: FAKE_USER_ID, username: `user_${FAKE_TOKEN}` } };
     if (u.pathname.endsWith("/media")) return { body: { data: [{ id: "1", caption: `see ${FAKE_TOKEN}`, permalink: `https://example.invalid/?t=${FAKE_TOKEN}` }] } };
     return undefined;
   });
@@ -352,7 +411,7 @@ test("instagram_account_insights drops paging, whose links embed the token", asy
   const h = await harness(() => ({
     body: {
       data: [{ name: "views", total_value: { value: 1 } }],
-      paging: { previous: `https://graph.instagram.com/v27.0/x/insights?access_token=${FAKE_TOKEN}&since=1`, next: `https://graph.instagram.com/v27.0/x/insights?access_token=${FAKE_TOKEN}&until=2` },
+      paging: { previous: `https://graph.facebook.com/v27.0/x/insights?access_token=${FAKE_TOKEN}&since=1`, next: `https://graph.facebook.com/v27.0/x/insights?access_token=${FAKE_TOKEN}&until=2` },
     },
   }));
   const { json } = await h.call("instagram_account_insights", { metrics: ["views"] });
@@ -379,15 +438,6 @@ test("instagram_weekly_metrics keeps the sums when the follows request fails", a
   await h.close();
 });
 
-test("a /me without user_id is an error; the app-scoped id is not used", async () => {
-  const h = await harness((u) => (u.pathname === "/v27.0/me" ? { body: { id: "999" } } : { body: { data: [] } }), tokenDir(true, { userId: false }));
-  const { json, calls, isError } = await h.call("instagram_recent_media");
-  assert.equal(isError, true);
-  assert.match(json.error, /no user_id/);
-  assert.deepEqual(calls.map((c) => c.url.pathname), ["/v27.0/me"]);
-  await h.close();
-});
-
 test("caption truncation never splits a surrogate pair", async () => {
   const caption = `${"a".repeat(199)}😀b`;
   const h = await harness((u) => (u.pathname.endsWith("/media") ? { body: { data: [{ id: "1", caption }] } } : undefined));
@@ -396,12 +446,12 @@ test("caption truncation never splits a surrogate pair", async () => {
   await h.close();
 });
 
-test("every request any tool made was a GET to graph.instagram.com, and no output held the token", () => {
+test("every request any tool made was a GET to graph.facebook.com, and no output held the token", () => {
   assert.ok(allCalls.length > 15, `expected the tests above to have made requests, got ${allCalls.length}`);
   for (const c of allCalls) {
     assert.equal(c.method, "GET");
     assert.equal(c.url.protocol, "https:");
-    assert.equal(c.url.host, "graph.instagram.com");
+    assert.equal(c.url.host, "graph.facebook.com");
     assert.equal(c.redirect, "error");
     assert.equal(c.hasSignal, true);
   }
