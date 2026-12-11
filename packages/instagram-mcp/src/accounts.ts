@@ -19,9 +19,10 @@ export async function listAssignedAccounts(fetchFn: FetchLike, apiVersion: strin
 
 const describe = (accounts: AssignedAccount[]) => accounts.map((a) => a.username ?? `id ${a.id}`).join(", ");
 
-// Picks the account: the one matching `choice` (a username, with or without
-// '@', or an id) when given, else the only assigned account. `howToChoose`
-// says how the caller can pass a choice.
+// Picks the account: the one matching `choice` when given, else the only
+// assigned account. A choice is tried as an exact id first, then as a
+// case-insensitive username; a leading '@' means username only.
+// `howToChoose` says how the caller can pass a choice.
 export function chooseAccount(accounts: AssignedAccount[], choice: string | undefined, howToChoose: string): AssignedAccount {
   if (accounts.length === 0) {
     throw new Error(
@@ -29,8 +30,10 @@ export function chooseAccount(accounts: AssignedAccount[], choice: string | unde
     );
   }
   if (choice !== undefined && choice.trim() !== "") {
-    const want = choice.trim().replace(/^@/, "").toLowerCase();
-    const match = accounts.find((a) => a.id === want || a.username?.toLowerCase() === want);
+    const raw = choice.trim();
+    const byId = raw.startsWith("@") ? undefined : accounts.find((a) => a.id === raw);
+    const name = raw.replace(/^@/, "").toLowerCase();
+    const match = byId ?? accounts.find((a) => a.username?.toLowerCase() === name);
     if (!match) {
       throw new Error(`No assigned Instagram account matches ${JSON.stringify(choice)}. Accounts on this token: ${describe(accounts)}.`);
     }
