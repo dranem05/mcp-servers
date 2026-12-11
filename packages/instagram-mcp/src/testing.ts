@@ -13,7 +13,10 @@ export interface RecordedCall {
   form?: URLSearchParams;
 }
 
-export type Route = (url: URL, call: RecordedCall) => { status?: number; body: unknown } | undefined;
+// A route may answer asynchronously, to let a test act while a request is
+// in flight, and may throw to simulate a network error or timeout.
+type Answer = { status?: number; body: unknown } | undefined;
+export type Route = (url: URL, call: RecordedCall) => Answer | Promise<Answer>;
 
 export function fakeFetch(route: Route): { fetch: FetchLike; calls: RecordedCall[] } {
   const calls: RecordedCall[] = [];
@@ -28,7 +31,7 @@ export function fakeFetch(route: Route): { fetch: FetchLike; calls: RecordedCall
       ...(init.body !== undefined ? { body: init.body, form: new URLSearchParams(init.body) } : {}),
     };
     calls.push(call);
-    const res = route(url, call) ?? { status: 404, body: { error: { message: `no fake route for ${url.pathname}`, code: 803 } } };
+    const res = (await route(url, call)) ?? { status: 404, body: { error: { message: `no fake route for ${url.pathname}`, code: 803 } } };
     const status = res.status ?? 200;
     const text = typeof res.body === "string" ? res.body : JSON.stringify(res.body);
     return { ok: status >= 200 && status < 300, status, text: async () => text };

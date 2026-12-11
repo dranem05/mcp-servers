@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { apiErrorFrom, buildUrl, DEFAULT_API_VERSION, FetchLike, graphGet, graphGetPaged, graphPost, InstagramApiError } from "./graph.js";
+import { apiErrorFrom, buildUrl, DEFAULT_API_VERSION, FetchLike, graphGet, graphGetPaged, graphPost, InstagramApiError, redact } from "./graph.js";
 import { FAKE_TOKEN, fakeFetch } from "./testing.js";
 
 test("buildUrl pins the version, host and params, and drops empty params", () => {
@@ -82,6 +82,32 @@ test("the token never appears in a non-JSON error body or a network error", asyn
   const e2 = await graphGet(failing, buildUrl("v27.0", "me"), FAKE_TOKEN).catch((e) => e);
   assert.match(e2.message, /Network error/);
   assert.ok(!e2.message.includes(FAKE_TOKEN));
+});
+
+test("redact also replaces the URL-encoded and form-encoded forms of a secret", () => {
+  const secret = "abc/def+ghi=jkl mno~pq";
+  const pct = encodeURIComponent(secret);
+  const form = new URLSearchParams({ x: secret }).toString().slice(2);
+  assert.notEqual(pct, secret);
+  assert.notEqual(form, pct);
+  const out = redact(`raw ${secret} pct ${pct} form ${form}`, [secret]);
+  assert.equal(out, "raw [redacted] pct [redacted] form [redacted]");
+  // A secret that encodes to itself is replaced exactly as before.
+  assert.equal(redact(`a ${FAKE_TOKEN} b`, [FAKE_TOKEN]), "a [redacted] b");
+});
+
+test("a network error that echoes the request never carries the token in its encoded form", async () => {
+  const token = "EAAfake/token+with=reserved chars~0000000000";
+  const echo: FetchLike = async (url, init) => {
+    throw new TypeError(`fetch failed for ${url} with body ${init.body ?? ""}`);
+  };
+  const forms = [token, encodeURIComponent(token), new URLSearchParams({ x: token }).toString().slice(2)];
+  const e1 = await graphGet(echo, buildUrl("v27.0", "me"), token).catch((e) => e);
+  const e2 = await graphPost(echo, buildUrl("v27.0", "17841400000000001/media"), { image_url: "https://example.com/a.jpg" }, token).catch((e) => e);
+  for (const e of [e1, e2]) {
+    assert.match(e.message, /Network error/);
+    for (const f of forms) assert.ok(!e.message.includes(f), `leaked ${f} in ${e.message}`);
+  }
 });
 
 test("graphGetPaged follows paging.next until the limit, and reports more available", async () => {

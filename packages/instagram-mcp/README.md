@@ -28,7 +28,7 @@ response after 30 seconds is aborted. Tool errors come back flagged
 | `instagram_weekly_metrics` | Totals for a Monday-based range: `views, total_interactions, likes, comments, shares, saves`, plus `follows`, `unfollows` and `net`. Params: `startMonday` (must be a Monday), `endDate` (optional, inclusive; defaults to that week's Sunday, or yesterday if the week is not over). |
 | `instagram_publishing_limit` | Read-only. `quota_usage` (posts published in the current rolling 24 hours) and `config` (`quota_total`, `quota_duration` in seconds), from `/{ig-user-id}/content_publishing_limit`. |
 | `instagram_publish_image` | **Posts publicly.** Publishes one JPEG to the feed. Params: `image_url`, `caption` (optional), `alt_text` (optional), `dry_run` (optional, default false). See [Publishing](#publishing). |
-| `instagram_publish_story` | **Posts publicly.** Publishes one JPEG as a Story. Params: `image_url`, `dry_run` (optional, default false). No caption or alt text. See [Publishing](#publishing). |
+| `instagram_publish_story` | **Posts publicly.** Publishes one JPEG as a Story. Params: `image_url`, `dry_run` (optional, default false). No caption or alt text; passing either is refused. See [Publishing](#publishing). |
 
 The first seven tools only read. The two publish tools post to the
 account and cannot be undone through this server.
@@ -185,9 +185,12 @@ that fixes it. The credentials file is read on each call, so a newly saved
 token takes effect without a restart. If the file has no `user_id`, the
 server looks the account up the same way `save-token` does, and asks you
 to re-run `save-token --account` when the token can read several. If a
-call on the recorded account id fails with Meta's code 100, the error adds
+read tool's call on the recorded account id (including
+`instagram_publishing_limit`) fails with Meta's code 100, the error adds
 that the account may no longer be assigned to this token, with the
-`save-token` command to pick an assigned one.
+`save-token` command to pick an assigned one. The publish tools leave that
+out: a code 100 there almost always means Meta rejected the image or a
+parameter.
 
 ## Publishing
 
@@ -203,8 +206,9 @@ A call follows Meta's container flow, once:
 1. `POST /{ig-user-id}/media` with `image_url`, and `caption` and
    `alt_text` when given (a Story sends `media_type=STORIES` instead, with
    no caption or alt text). Meta returns a container id.
-2. `GET /{container-id}?fields=status_code`, every 2 seconds for up to 60
-   seconds, until the status is `FINISHED`.
+2. `GET /{container-id}?fields=status_code`, every 2 seconds, until the
+   status is `FINISHED` (see [Time limit and canceling](#time-limit-and-canceling)
+   for how long it waits).
 3. `POST /{ig-user-id}/media_publish` with `creation_id=<container id>`.
    Meta returns the media id.
 4. `GET /{media-id}?fields=id,permalink,media_type,timestamp`. The result
@@ -223,9 +227,9 @@ prevent, so:
 - **One container and one publish request per call.** Nothing is
   retried: not the container, not `media_publish`.
 - **Publishes only on `FINISHED`.** On `ERROR`, `EXPIRED`, an unrecognized
-  status, a failed status check, or still `IN_PROGRESS` after 60 seconds,
-  nothing is published and the error names the container id and its last
-  status. `PUBLISHED` on the container this call just created is reported,
+  status, a failed status check, or not yet `FINISHED` when the call's
+  time for waiting runs out, nothing is published and the error names the
+  container id and its last status. `PUBLISHED` on the container this call just created is reported,
   and nothing more is sent.
 - **An unknown outcome is reported, not repeated.** If the publish request
   fails in any way (network error, timeout, an HTTP error, an unreadable
@@ -236,28 +240,61 @@ prevent, so:
   after Meta accepted the publish, the call still succeeds with the media
   id and a note, so nothing invites a retry.
 - **One publish at a time.** A second publish call while one is still
-  running on the same server is refused before any request. A client that
-  gives up waiting on a slow call can't start a second post this way;
-  note the first call may still post after the client stopped waiting, so
-  check recent media before calling again.
+  running on the same server is refused before any request.
+- **Unknown arguments are refused.** Each publish tool's input schema
+  allows only the arguments it defines (`additionalProperties: false`),
+  and the MCP SDK checks it before the tool runs, so a misspelled
+  argument (`captions`, `alt`) or one the tool does not take (a `caption`
+  for a Story) is an error naming it and the accepted ones, with nothing
+  sent, in `dry_run` too.
+
+### Time limit and canceling
+
+MCP clients commonly give up on a request after 60 seconds (the MCP SDK's
+default) and send a cancel. So a publish call finishes within about **45
+seconds** of starting, whatever Meta does:
+
+- The first 27 seconds are for looking up the account (only when the
+  credentials file has no `user_id`), creating the container and
+  checking its status. Each of those requests gets at most 5 seconds
+  (10 for creating the container), cut to the time left in those 27
+  seconds; a request is not started with under 2 seconds left.
+- The last 18 seconds are kept for the publish request (15 seconds) and
+  reading the published post (3 seconds). `media_publish` is sent only if
+  the container is `FINISHED` and all 18 seconds are still left. If not,
+  nothing is published, and the error names the container id and its
+  last status. A new call creates a new container.
+
+Canceling (or a client timeout, which sends a cancel) before
+`media_publish` is sent stops the call: no further request is sent,
+nothing is published, and the next publish call can run. A request
+already in flight is left to finish, at most 10 seconds, before the
+call stops. Once `media_publish` has been sent, a cancel changes nothing:
+the request runs to its result. The post may then go out without that
+result reaching the client (the SDK drops the reply to a canceled
+request), so check `instagram_recent_media` (or `instagram_stories`)
+before calling again.
 
 ### Limits checked before any request
 
 A call that breaks one of these is refused with a clear error, and
 nothing is sent:
 
-- `image_url` must parse as an `https` URL, with no surrounding
-  whitespace. The server never fetches the image itself.
+- `image_url` must parse as an `https` URL, with no whitespace, control
+  character or invisible format character anywhere in it (the URL parser
+  would silently drop some of them, so Meta could fetch a different URL
+  from the one checked) and no user name or password. The server never
+  fetches the image itself.
 - `caption`: at most 2,200 characters, 30 hashtags and 20 @-mentions.
 - `alt_text`: at most 1,000 characters.
 
 Characters are counted as UTF-16 code units, so an emoji counts as 2.
-That is never fewer than Meta's count under any reading, so a caption
-accepted here is never over Meta's limit. Hashtags and mentions are
-counted the same strict way: every `#` or `@` followed by a character
-other than whitespace or another `#`/`@` counts, so `C#1` and an email
-address count too. Text with a broken (unpaired surrogate) character is
-refused, since it cannot be sent unchanged.
+That is at least as strict as counting code points or grapheme clusters.
+Hashtags and mentions are counted strictly too: the count includes at
+least every ASCII and fullwidth `#` / `@` marker (`#`, `＃`, `@`, `＠`)
+followed by a character other than whitespace or another marker, so
+`C#1` and an email address count as well. Text with a broken (unpaired
+surrogate) character is refused, since it cannot be sent unchanged.
 
 ### Limits Meta enforces that this server cannot check
 
@@ -293,7 +330,9 @@ command includes `--expires-at <new expiry date>`: without it the new token
 would be saved with no known expiry, and these checks would stop.
 
 The token is never written to a tool result, an error or a log line; any
-echo of it in an API response or error is replaced with `[redacted]`.
+echo of it in an API response or error, as given or in the URL-encoded
+and form-encoded forms a request carries it in, is replaced with
+`[redacted]`.
 
 ## Known limits
 
@@ -359,9 +398,10 @@ The tests use an injected fake `fetch`, an instant fake sleep, and
 synthetic responses: the exact requests each tool builds, paging, weekly
 date validation, the follows breakdown, error mapping, account
 resolution, the expiry checks, atomic 0600 writes, the publishing flow
-(every container status, timeouts, failed and unreadable publish
-responses, input limits and their boundaries, caption encoding, dry
-runs), and that the token never appears in any tool output, error or
+(every container status, the time budget and per-request timeouts,
+canceling before and after `media_publish`, failed and unreadable
+publish responses, input limits and their boundaries, unknown arguments
+through a real MCP client, caption encoding, dry runs), and that the token never appears in any tool output, error or
 `save-token` output. One test collects every request made by every tool
 in the suite and checks that each went to `https://graph.facebook.com`,
 that the read tools sent only GETs, and that only the publish tools sent

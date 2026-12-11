@@ -40,10 +40,16 @@ function tokenDir(withCreds: boolean, opts: { userId?: boolean; expiresInDays?: 
 // Each tool call clears the recorded requests first, so `calls` holds only
 // that call's requests; every request and output is also kept for the
 // whole-file checks at the end. Waits between container status checks are
-// instant: sleep advances a fake clock and is recorded in `sleeps`.
-async function harness(route: Route, dir = tokenDir(true), opts: { sleep?: (ms: number) => Promise<void> } = {}) {
+// instant: sleep advances a fake clock and is recorded in `sleeps`. A test
+// can pass its own clock and advance it in a route to simulate a slow
+// request.
+async function harness(
+  route: Route,
+  dir = tokenDir(true),
+  opts: { sleep?: (ms: number) => Promise<void>; clock?: { now: number } } = {}
+) {
   const ff = fakeFetch(route);
-  let clock = 0;
+  const clock = opts.clock ?? { now: 0 };
   const sleeps: number[] = [];
   const server = createServer({
     slug: "test",
@@ -51,10 +57,10 @@ async function harness(route: Route, dir = tokenDir(true), opts: { sleep?: (ms: 
     apiVersion: "v27.0",
     fetch: ff.fetch,
     now: () => NOW,
-    clock: () => clock,
+    clock: () => clock.now,
     sleep: async (ms) => {
       sleeps.push(ms);
-      clock += ms;
+      clock.now += ms;
       if (opts.sleep) await opts.sleep(ms);
     },
   });
@@ -62,21 +68,44 @@ async function harness(route: Route, dir = tokenDir(true), opts: { sleep?: (ms: 
   await server.connect(st);
   const client = new Client({ name: "test-client", version: "0.0.0" });
   await client.connect(ct);
+  const finish = (name: string, res: { content: Array<{ text?: string }>; isError?: boolean }) => {
+    const text = res.content.map((c) => c.text ?? "").join("\n");
+    allOutputs.push(text);
+    allCalls.push(...ff.calls.map((c) => ({ ...c, tool: name })));
+    let json: any;
+    try {
+      json = JSON.parse(text);
+    } catch {
+      json = undefined;
+    }
+    return { text, json, calls: [...ff.calls], sleeps: [...sleeps], isError: res.isError === true };
+  };
   return {
+    client,
     async call(name: string, args: Record<string, unknown> = {}) {
       ff.calls.length = 0;
       sleeps.length = 0;
       const res = (await client.callTool({ name, arguments: args })) as { content: Array<{ text?: string }>; isError?: boolean };
-      const text = res.content.map((c) => c.text ?? "").join("\n");
-      allOutputs.push(text);
+      return finish(name, res);
+    },
+    // A call the client cancels with `signal`. The SDK drops the server's
+    // reply to a canceled request, so this resolves once the server has had
+    // time to finish, with the requests the call made.
+    async canceled(name: string, args: Record<string, unknown>, signal: AbortSignal) {
+      ff.calls.length = 0;
+      sleeps.length = 0;
+      await assert.rejects(client.callTool({ name, arguments: args }, undefined, { signal }));
+      for (let i = 0; i < 20; i++) await new Promise((r) => setImmediate(r));
       allCalls.push(...ff.calls.map((c) => ({ ...c, tool: name })));
-      let json: any;
-      try {
-        json = JSON.parse(text);
-      } catch {
-        json = undefined;
-      }
-      return { text, json, calls: [...ff.calls], sleeps: [...sleeps], isError: res.isError === true };
+      return { calls: [...ff.calls] };
+    },
+    // Calls a tool's handler directly with a given cancel signal, to read the
+    // result the SDK would drop for a canceled request.
+    async direct(name: string, args: Record<string, unknown>, signal: AbortSignal) {
+      ff.calls.length = 0;
+      sleeps.length = 0;
+      const res = await (server as any)._registeredTools[name].handler(args, { signal });
+      return finish(name, res);
     },
     close: () => client.close(),
   };
@@ -644,7 +673,7 @@ test("a caption with newlines, emoji, &, =, #, + and a bullet arrives in the bod
 
 test("instagram_publish_story sends media_type=STORIES with no caption or alt text, and leaves out a missing permalink", async () => {
   const h = await harness(publishRoute({ details: { body: { id: MEDIA_ID, media_type: "IMAGE", timestamp: "2026-06-25T15:00:00+0000" } } }));
-  const { json, calls, isError } = await h.call("instagram_publish_story", { image_url: IMAGE_URL, caption: "ignored", alt_text: "ignored" });
+  const { json, calls, isError } = await h.call("instagram_publish_story", { image_url: IMAGE_URL });
   assert.equal(isError, false);
   const [create] = containerPosts(calls);
   assert.deepEqual(formKeys(create), ["access_token", "image_url", "media_type"]);
@@ -653,6 +682,263 @@ test("instagram_publish_story sends media_type=STORIES with no caption or alt te
   assert.equal(json.media_id, MEDIA_ID);
   assert.equal("permalink" in json, false);
   await h.close();
+});
+
+test("an argument a publish tool does not define is refused before any request, dry_run included", async () => {
+  const h = await harness(publishRoute());
+  const cases: Array<[string, Record<string, unknown>, string[], RegExp]> = [
+    ["instagram_publish_image", { image_url: IMAGE_URL, captions: "Hello" }, ["captions"], /image_url, caption, alt_text, dry_run/],
+    ["instagram_publish_image", { image_url: IMAGE_URL, caption: "Hello", alt: "A photo" }, ["alt"], /image_url, caption, alt_text, dry_run/],
+    ["instagram_publish_story", { image_url: IMAGE_URL, caption: "Hello" }, ["caption"], /image_url, dry_run/],
+    ["instagram_publish_story", { image_url: IMAGE_URL, caption: "Hello", alt_text: "A photo" }, ["caption", "alt_text"], /image_url, dry_run/],
+  ];
+  for (const [tool, args, unknown, accepted] of cases) {
+    for (const dry_run of [undefined, false, true]) {
+      const { text, calls, isError } = await h.call(tool, dry_run === undefined ? args : { ...args, dry_run });
+      const label = `${tool} ${JSON.stringify(args)} dry_run=${dry_run}`;
+      assert.equal(isError, true, label);
+      for (const key of unknown) assert.match(text, new RegExp(`\\b${key}\\b`), label);
+      assert.match(text, /Unknown argument/, label);
+      assert.match(text, accepted, label);
+      assert.match(text, /Nothing was sent/, label);
+      assert.equal(calls.length, 0, label);
+    }
+  }
+  // Clients see the same rule in the tools' input schemas.
+  const { tools } = await h.client.listTools();
+  for (const name of ["instagram_publish_image", "instagram_publish_story"]) {
+    assert.equal(tools.find((t) => t.name === name)?.inputSchema.additionalProperties, false, name);
+  }
+  await h.close();
+});
+
+test("a cancel before media_publish sends nothing more, releases the lock, and names the container", async () => {
+  // Canceled while the container is IN_PROGRESS, during the wait between checks.
+  {
+    const ac = new AbortController();
+    const h = await harness(publishRoute({ statuses: ["IN_PROGRESS", "FINISHED"] }), tokenDir(true), {
+      sleep: async () => {
+        ac.abort();
+        await new Promise((r) => setImmediate(r));
+      },
+    });
+    const { calls } = await h.canceled("instagram_publish_image", { image_url: IMAGE_URL }, ac.signal);
+    assert.equal(containerPosts(calls).length, 1);
+    assert.equal(publishPosts(calls).length, 0);
+    assert.equal(calls.filter((c) => c.url.pathname === CONTAINER_PATH).length, 1, "no status check after the cancel");
+    const next = await h.call("instagram_publish_story", { image_url: IMAGE_URL });
+    assert.equal(next.isError, false, next.text);
+    assert.equal(publishPosts(next.calls).length, 1);
+    await h.close();
+  }
+  // Canceled just after the container reports FINISHED.
+  {
+    const ac = new AbortController();
+    const route = publishRoute();
+    const h = await harness((u, c) => {
+      const r = route(u, c);
+      if (c.method === "GET" && u.pathname === CONTAINER_PATH) ac.abort();
+      return r;
+    });
+    const { calls } = await h.canceled("instagram_publish_image", { image_url: IMAGE_URL }, ac.signal);
+    assert.equal(containerPosts(calls).length, 1);
+    assert.equal(publishPosts(calls).length, 0);
+    await h.close();
+  }
+  // The error the handler returns names the container and its last status.
+  for (const [statuses, last] of [
+    [["IN_PROGRESS", "FINISHED"], /last status IN_PROGRESS/],
+    [["FINISHED"], /last status FINISHED/],
+  ] as Array<[string[], RegExp]>) {
+    const ac = new AbortController();
+    const route = publishRoute({ statuses });
+    const h = await harness(
+      (u, c) => {
+        const r = route(u, c);
+        if (statuses.length === 1 && c.method === "GET" && u.pathname === CONTAINER_PATH) ac.abort();
+        return r;
+      },
+      tokenDir(true),
+      { sleep: async () => ac.abort() }
+    );
+    const { json, calls, isError } = await h.direct("instagram_publish_image", { image_url: IMAGE_URL }, ac.signal);
+    assert.equal(isError, true);
+    assert.equal(publishPosts(calls).length, 0);
+    assert.match(json.error, /canceled/);
+    assert.match(json.error, new RegExp(`container ${CONTAINER_ID}`));
+    assert.match(json.error, last);
+    assert.match(json.error, /not published/);
+    const next = await h.call("instagram_publish_image", { image_url: IMAGE_URL });
+    assert.equal(publishPosts(next.calls).length, 1, "the lock is released after a cancel");
+    await h.close();
+  }
+  // Canceled before the call started: nothing is sent at all.
+  {
+    const ac = new AbortController();
+    ac.abort();
+    const h = await harness(publishRoute());
+    const { json, calls } = await h.direct("instagram_publish_image", { image_url: IMAGE_URL }, ac.signal);
+    assert.equal(calls.length, 0);
+    assert.match(json.error, /canceled before anything was sent/);
+    await h.close();
+  }
+});
+
+test("a cancel after media_publish was sent changes nothing: the call finishes and reports the post", async () => {
+  const ac = new AbortController();
+  const route = publishRoute();
+  const h = await harness((u, c) => {
+    if (c.method === "POST" && u.pathname === PUBLISH_PATH) ac.abort();
+    return route(u, c);
+  });
+  const { json, calls, isError } = await h.direct("instagram_publish_image", { image_url: IMAGE_URL }, ac.signal);
+  assert.equal(isError, false);
+  assert.equal(json.published, true);
+  assert.equal(json.media_id, MEDIA_ID);
+  assert.equal(publishPosts(calls).length, 1);
+  await h.close();
+});
+
+test("the whole publish call stays within its time budget, and never publishes once it has run out", async () => {
+  // A container create that answers after 26 s leaves no time to check it.
+  {
+    const clock = { now: 0 };
+    const route = publishRoute();
+    const h = await harness(
+      (u, c) => {
+        if (c.method === "POST" && u.pathname === MEDIA_PATH) clock.now += 26_000;
+        return route(u, c);
+      },
+      tokenDir(true),
+      { clock }
+    );
+    const { json, calls, isError } = await h.call("instagram_publish_image", { image_url: IMAGE_URL });
+    assert.equal(isError, true);
+    assert.equal(publishPosts(calls).length, 0);
+    assert.equal(calls.length, 1);
+    assert.match(json.error, new RegExp(`Container ${CONTAINER_ID}`));
+    assert.match(json.error, /not published/);
+    await h.close();
+  }
+  // A FINISHED status that arrives after the time for publishing has passed.
+  {
+    const clock = { now: 0 };
+    const route = publishRoute({ statuses: ["IN_PROGRESS", "FINISHED"] });
+    const h = await harness(
+      (u, c) => {
+        if (c.method === "GET" && u.pathname === CONTAINER_PATH) clock.now += 14_000;
+        return route(u, c);
+      },
+      tokenDir(true),
+      { clock }
+    );
+    const { json, calls, isError } = await h.call("instagram_publish_image", { image_url: IMAGE_URL });
+    assert.equal(isError, true);
+    assert.equal(publishPosts(calls).length, 0);
+    assert.match(json.error, new RegExp(`Container ${CONTAINER_ID}`));
+    assert.match(json.error, /last status FINISHED/);
+    assert.match(json.error, /not published/);
+    await h.close();
+  }
+  // Every request's timeout is cut to the time left: a status check with 3 s
+  // left before publishing gets a 3 s timeout, not the usual 5 s.
+  {
+    const clock = { now: 0 };
+    const route = publishRoute();
+    const h = await harness(
+      (u, c) => {
+        if (c.method === "POST" && u.pathname === MEDIA_PATH) clock.now += 24_000;
+        if (c.method === "GET" && u.pathname === CONTAINER_PATH) throw Object.assign(new Error("timed out"), { name: "TimeoutError" });
+        return route(u, c);
+      },
+      tokenDir(true),
+      { clock }
+    );
+    const { json, calls } = await h.call("instagram_publish_image", { image_url: IMAGE_URL });
+    assert.equal(publishPosts(calls).length, 0);
+    assert.match(json.error, /no response within 3s/);
+    await h.close();
+  }
+  // The publish POST gets its reserved 15 s.
+  {
+    const route = publishRoute();
+    const h = await harness((u, c) => {
+      if (c.method === "POST" && u.pathname === PUBLISH_PATH) throw Object.assign(new Error("timed out"), { name: "TimeoutError" });
+      return route(u, c);
+    });
+    const { json, calls } = await h.call("instagram_publish_image", { image_url: IMAGE_URL });
+    assert.equal(publishPosts(calls).length, 1);
+    assert.match(json.error, /Publish outcome unknown/);
+    assert.match(json.error, /no response within 15s/);
+    await h.close();
+  }
+});
+
+test("a slow call that stays within the budget still publishes exactly once", async () => {
+  const clock = { now: 0 };
+  const route = publishRoute({ statuses: ["IN_PROGRESS", "IN_PROGRESS", "FINISHED"] });
+  const slow: Record<string, number> = {
+    [`GET /v27.0/me/assigned_instagram_accounts`]: 3_000,
+    [`POST ${MEDIA_PATH}`]: 8_000,
+    [`GET ${CONTAINER_PATH}`]: 3_000,
+    [`POST ${PUBLISH_PATH}`]: 10_000,
+    [`GET ${MEDIA_ID_PATH}`]: 2_000,
+  };
+  const h = await harness(
+    (u, c) => {
+      clock.now += slow[`${c.method} ${u.pathname}`] ?? 0;
+      if (u.pathname === "/v27.0/me/assigned_instagram_accounts") return { body: { data: [{ id: FAKE_USER_ID, username: FAKE_USERNAME }] } };
+      return route(u, c);
+    },
+    tokenDir(true, { userId: false }),
+    { clock }
+  );
+  const { json, calls, isError, text } = await h.call("instagram_publish_image", { image_url: IMAGE_URL });
+  assert.equal(isError, false, text);
+  assert.equal(containerPosts(calls).length, 1);
+  assert.equal(publishPosts(calls).length, 1);
+  assert.equal(json.permalink, "https://www.instagram.com/p/AAA/");
+  assert.ok(clock.now <= 45_000, `took ${clock.now} ms`);
+  await h.close();
+});
+
+test("an expired token on the status check or on media_publish still gives the save-token command", async () => {
+  const expired = { status: 400, body: { error: { message: "Error validating access token", code: 190 } } };
+  const route = publishRoute({ publish: expired });
+  const status = await harness((u, c) => (c.method === "GET" && u.pathname === CONTAINER_PATH ? expired : route(u, c)));
+  const r1 = await status.call("instagram_publish_image", { image_url: IMAGE_URL });
+  assert.match(r1.json.error, new RegExp(`status of container ${CONTAINER_ID}, so it was not published`));
+  assert.match(r1.json.error, /Then run: pbpaste \| instagram-mcp save-token --slug test/);
+  assert.equal(publishPosts(r1.calls).length, 0);
+  await status.close();
+
+  const publish = await harness(route);
+  const r2 = await publish.call("instagram_publish_image", { image_url: IMAGE_URL });
+  assert.match(r2.json.error, /Publish outcome unknown/);
+  assert.match(r2.json.error, /may or may not have gone out/);
+  assert.match(r2.json.error, /Then run: pbpaste \| instagram-mcp save-token --slug test/);
+  assert.equal(publishPosts(r2.calls).length, 1);
+  await publish.close();
+});
+
+test("a rejected container (code 100) does not suggest the account is no longer assigned; the publishing limit still does", async () => {
+  const h = await harness(
+    publishRoute({
+      create: { status: 400, body: { error: { message: "Only photo or video can be accepted as media type.", code: 100, error_subcode: 2207052 } } },
+    })
+  );
+  for (const tool of ["instagram_publish_image", "instagram_publish_story"]) {
+    const { json, calls } = await h.call(tool, { image_url: IMAGE_URL });
+    assert.match(json.error, /Creating the media container failed, so nothing was published/);
+    assert.doesNotMatch(json.error, /may no longer be assigned/, tool);
+    assert.equal(calls.length, 1);
+  }
+  await h.close();
+
+  const limit = await harness(() => ({ status: 400, body: { error: { message: "Unsupported get request.", code: 100, error_subcode: 33 } } }));
+  const { json } = await limit.call("instagram_publishing_limit");
+  assert.match(json.error, /may no longer be assigned/);
+  await limit.close();
 });
 
 test("IN_PROGRESS is checked again every 2 s until FINISHED, then published once", async () => {
@@ -686,14 +972,16 @@ test("a container that is not FINISHED is never published, and the error names i
   }
 });
 
-test("a container still IN_PROGRESS after 60 s is not published", async () => {
+test("a container still IN_PROGRESS when the time for checking runs out is not published", async () => {
   const h = await harness(publishRoute({ statuses: ["IN_PROGRESS"] }));
   const { json, calls, sleeps, isError } = await h.call("instagram_publish_image", { image_url: IMAGE_URL });
   assert.equal(isError, true);
   assert.equal(publishPosts(calls).length, 0);
-  assert.equal(calls.filter((c) => c.url.pathname === CONTAINER_PATH).length, 31);
-  assert.equal(sleeps.reduce((a, b) => a + b, 0), 60_000);
-  assert.match(json.error, new RegExp(`Container ${CONTAINER_ID} was still IN_PROGRESS after 60s \\(last status IN_PROGRESS\\)`));
+  // Checks at 0, 2, ... 24 s: the last one that still leaves 2 s for a request
+  // before the 27 s mark, after which only the publish slice remains.
+  assert.equal(calls.filter((c) => c.url.pathname === CONTAINER_PATH).length, 13);
+  assert.equal(sleeps.reduce((a, b) => a + b, 0), 24_000);
+  assert.match(json.error, new RegExp(`Container ${CONTAINER_ID} was still IN_PROGRESS .*\\(last status IN_PROGRESS\\), so it was not published`));
   await h.close();
 });
 
@@ -732,6 +1020,12 @@ test("each input over a limit is refused before any request", async () => {
     ["instagram_publish_image", { image_url: "http://example.com/a.jpg" }, /must be an https URL/],
     ["instagram_publish_image", { image_url: "not a url" }, /not a valid URL/],
     ["instagram_publish_image", { image_url: " https://example.com/a.jpg" }, /whitespace/],
+    ["instagram_publish_image", { image_url: "https://exa\tmple.com/a.jpg" }, /whitespace or control character/],
+    ["instagram_publish_image", { image_url: "https://example.com/a\n.jpg" }, /whitespace or control character/],
+    ["instagram_publish_story", { image_url: "https://example.com/a b.jpg" }, /whitespace or control character/],
+    ["instagram_publish_image", { image_url: "https://user:secret@example.com/a.jpg" }, /user name or password/],
+    ["instagram_publish_story", { image_url: "https://user@example.com/a.jpg" }, /user name or password/],
+    ["instagram_publish_image", { image_url: IMAGE_URL, caption: "＃a ".repeat(31) }, /31 hashtags; the limit is 30/],
     ["instagram_publish_story", { image_url: "http://example.com/a.jpg" }, /must be an https URL/],
     ["instagram_publish_story", { image_url: "ftp://example.com/a.jpg" }, /must be an https URL/],
     ["instagram_publish_image", { image_url: IMAGE_URL, caption: "x".repeat(2201) }, /caption is 2201 characters/],

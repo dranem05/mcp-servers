@@ -9,9 +9,15 @@ export interface AssignedAccount {
   username?: string;
 }
 
-export async function listAssignedAccounts(fetchFn: FetchLike, apiVersion: string, token: string): Promise<AssignedAccount[]> {
+// `pageTimeout` is passed to graphGetPaged: the timeout for each page.
+export async function listAssignedAccounts(
+  fetchFn: FetchLike,
+  apiVersion: string,
+  token: string,
+  pageTimeout?: () => number
+): Promise<AssignedAccount[]> {
   const url = buildUrl(apiVersion, "me/assigned_instagram_accounts", { fields: "id,username" });
-  const { items } = await graphGetPaged(fetchFn, url, token, 100);
+  const { items } = await graphGetPaged(fetchFn, url, token, 100, undefined, pageTimeout);
   return items
     .filter((a) => a?.id !== undefined && a?.id !== null && a?.id !== "")
     .map((a) => ({ id: String(a.id), ...(typeof a.username === "string" ? { username: a.username } : {}) }));

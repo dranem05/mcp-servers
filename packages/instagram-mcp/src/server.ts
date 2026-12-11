@@ -15,12 +15,20 @@ import {
   WEEKLY_SUM_METRICS,
 } from "./insights.js";
 import {
+  ACCOUNT_LOOKUP_TIMEOUT_MS,
   ALT_TEXT_MAX,
   CAPTION_MAX as PUBLISH_CAPTION_MAX,
+  CREATE_TIMEOUT_MS,
+  DETAILS_TIMEOUT_MS,
   HASHTAG_MAX,
   MENTION_MAX,
+  MIN_REQUEST_MS,
   POLL_INTERVAL_MS,
-  POLL_TIMEOUT_MS,
+  PUBLISH_BUDGET_MS,
+  PUBLISH_POST_TIMEOUT_MS,
+  PUBLISH_RESERVE_MS,
+  PublishBudget,
+  STATUS_TIMEOUT_MS,
   validateAltText,
   validateCaption,
   validateImageUrl,
@@ -99,9 +107,10 @@ export function createServer(ctx: ServerContext): McpServer {
   // The professional account id for /{ig-user-id}/... paths: recorded in
   // the credentials file by save-token, else looked up from the accounts
   // assigned to the token (an error if there are several to choose from).
-  async function userId(token: string, recorded?: string): Promise<string> {
+  // `pageTimeout` bounds each lookup request, for callers with a deadline.
+  async function userId(token: string, recorded?: string, pageTimeout?: () => number): Promise<string> {
     if (recorded) return recorded;
-    const accounts = await listAssignedAccounts(ctx.fetch, ctx.apiVersion, token);
+    const accounts = await listAssignedAccounts(ctx.fetch, ctx.apiVersion, token, pageTimeout);
     const choose = `re-run save-token with --account <username-or-id> to record which one to use: ${tokens.renewCommand(" --account <username-or-id>")}`;
     return chooseAccount(accounts, undefined, choose).id;
   }
@@ -378,6 +387,8 @@ export function createServer(ctx: ServerContext): McpServer {
   // Publishing. A call creates one container, waits for it to be FINISHED,
   // and sends media_publish at most once; nothing here retries a POST, and
   // a failed or unknown publish outcome is reported rather than repeated.
+  // Each call runs within a PublishBudget (see publish.ts), and stops short
+  // of media_publish if the budget runs out or the client cancels the call.
   const sleep = ctx.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
   const clock = ctx.clock ?? (() => performance.now());
 
@@ -401,34 +412,71 @@ export function createServer(ctx: ServerContext): McpServer {
   // as no id.
   const idOf = (body: any): string | undefined => (typeof body?.id === "string" ? body.id : undefined);
 
-  function publishOutcomeUnknown(kind: PublishKind, containerId: string, detail: string): Error {
-    return new Error(
+  const messageOf = (e: unknown): string => (e instanceof Error ? e.message : String(e));
+
+  // A new message for an error from a request. A Meta error keeps its type
+  // and code, so explain() still adds the save-token command for an expired
+  // or invalid token.
+  function withMessage(e: unknown, message: string): Error {
+    return e instanceof InstagramApiError ? new InstagramApiError(message, e.status, e.code, e.subcode) : new Error(message);
+  }
+
+  function publishOutcomeUnknown(kind: PublishKind, containerId: string, detail: string, cause?: unknown): Error {
+    return withMessage(
+      cause,
       `Publish outcome unknown: the media_publish request for container ${containerId} ${detail}. ` +
         `The post may or may not have gone out. ${CHECK_RECENT[kind]} before trying again; this server never retries publishing.`
     );
   }
 
+  // Ends the call before media_publish when the client has canceled it (or
+  // its connection closed). `stage` says how far the call got.
+  function stopIfCanceled(signal: AbortSignal, stage: { containerId: string; lastStatus: string } | string): void {
+    if (!signal.aborted) return;
+    if (typeof stage === "string") {
+      throw new Error(`The call was canceled ${stage}, so nothing was published.`);
+    }
+    throw new Error(
+      `The call was canceled, so container ${stage.containerId} was not published (last status ${stage.lastStatus}). Nothing more was sent.`
+    );
+  }
+
+  const CONTAINER_STATUSES = new Set(["FINISHED", "IN_PROGRESS", "ERROR", "EXPIRED", "PUBLISHED"]);
+
+  function outOfTime(containerId: string, lastStatus: string): Error {
+    return new Error(
+      `Container ${containerId} was not published: this call's time for getting it ready ran out (last status ${lastStatus}). ` +
+        "Nothing was posted; a new call creates a new container."
+    );
+  }
+
   // Polls the container until FINISHED. Throws, naming the container and its
-  // last status, on any other outcome; the caller publishes only on return.
-  async function waitForFinished(containerId: string, token: string): Promise<void> {
-    const deadline = clock() + POLL_TIMEOUT_MS;
+  // last status, on any other outcome, when the budget leaves no time for
+  // another check, or when the call is canceled; returns only on FINISHED.
+  async function waitForFinished(containerId: string, token: string, budget: PublishBudget, signal: AbortSignal): Promise<void> {
+    let last = "not yet checked";
     for (;;) {
+      stopIfCanceled(signal, { containerId, lastStatus: last });
+      const timeout = budget.requestTimeout(STATUS_TIMEOUT_MS);
+      if (timeout === undefined) throw outOfTime(containerId, last);
       let body: any;
       try {
-        body = await graphGet(ctx.fetch, url(containerId, { fields: "status_code" }), token, undefined, "publish");
+        body = await graphGet(ctx.fetch, url(containerId, { fields: "status_code" }), token, timeout, "publish");
       } catch (e) {
-        throw new Error(
-          `Could not read the status of container ${containerId}, so it was not published: ${e instanceof Error ? e.message : String(e)}`
-        );
+        throw withMessage(e, `Could not read the status of container ${containerId}, so it was not published: ${messageOf(e)}`);
       }
       const status = typeof body?.status_code === "string" ? body.status_code : undefined;
+      // Meta's own status names are shown as is; anything else is quoted and
+      // cut short, since it is unchecked text from the response.
+      last = status === undefined ? "none" : CONTAINER_STATUSES.has(status) ? status : JSON.stringify(status).slice(0, 80);
+      stopIfCanceled(signal, { containerId, lastStatus: last });
       switch (status) {
         case "FINISHED":
           return;
         case "IN_PROGRESS":
-          if (clock() + POLL_INTERVAL_MS > deadline) {
+          if (!budget.canWait(POLL_INTERVAL_MS)) {
             throw new Error(
-              `Container ${containerId} was still IN_PROGRESS after ${POLL_TIMEOUT_MS / 1000}s (last status IN_PROGRESS), so it was not published. Nothing was posted; a new call creates a new container.`
+              `Container ${containerId} was still IN_PROGRESS when this call's time for processing ran out (last status IN_PROGRESS), so it was not published. Nothing was posted; a new call creates a new container.`
             );
           }
           await sleep(POLL_INTERVAL_MS);
@@ -444,14 +492,12 @@ export function createServer(ctx: ServerContext): McpServer {
             `Container ${containerId} reported PUBLISHED before this call published it (last status PUBLISHED). Nothing more was sent. Check recent media to see what is live.`
           );
         default:
-          throw new Error(
-            `Container ${containerId} returned an unrecognized status (last status ${status === undefined ? "none" : JSON.stringify(status).slice(0, 80)}), so it was not published.`
-          );
+          throw new Error(`Container ${containerId} returned an unrecognized status (last status ${last}), so it was not published.`);
       }
     }
   }
 
-  async function publish(kind: PublishKind, containerParams: Params, dryRun: boolean) {
+  async function publish(kind: PublishKind, containerParams: Params, dryRun: boolean, budget: PublishBudget, signal: AbortSignal) {
     const { creds, warnings } = tokens.get();
     const token = creds.access_token;
     const v = ctx.apiVersion;
@@ -465,7 +511,7 @@ export function createServer(ctx: ServerContext): McpServer {
           requests: [
             { step: "create container", method: "POST", path: `/${v}/${accountId}/media`, params: sentParams(containerParams) },
             {
-              step: `wait until the container is FINISHED (checked every ${POLL_INTERVAL_MS / 1000}s for up to ${POLL_TIMEOUT_MS / 1000}s)`,
+              step: `wait until the container is FINISHED (checked every ${POLL_INTERVAL_MS / 1000}s while the call's time allows)`,
               method: "GET",
               path: `/${v}/{container-id}`,
               params: { fields: "status_code" },
@@ -483,33 +529,43 @@ export function createServer(ctx: ServerContext): McpServer {
     }
     publishInFlight = true;
     try {
-      const id = await userId(token, creds.user_id);
+      stopIfCanceled(signal, "before anything was sent");
+      const id = await userId(token, creds.user_id, () => {
+        const t = budget.requestTimeout(ACCOUNT_LOOKUP_TIMEOUT_MS);
+        if (t === undefined) throw new Error("This call's time ran out while looking up the account, before a container was created, so nothing was published.");
+        return t;
+      });
+      stopIfCanceled(signal, "before the media container was created");
 
+      const createTimeout = budget.requestTimeout(CREATE_TIMEOUT_MS);
+      if (createTimeout === undefined) {
+        throw new Error("This call's time ran out before the media container was created, so nothing was published.");
+      }
       let created: any;
       try {
-        created = await graphPost(ctx.fetch, url(`${id}/media`), containerParams, token);
+        created = await graphPost(ctx.fetch, url(`${id}/media`), containerParams, token, createTimeout);
       } catch (e) {
-        // Keeps the error's type, so explain() still adds its hints.
-        if (e instanceof Error) {
-          e.message = `Creating the media container failed, so nothing was published: ${e.message}`;
-          throw e;
-        }
-        throw new Error(`Creating the media container failed, so nothing was published: ${String(e)}`);
+        throw withMessage(e, `Creating the media container failed, so nothing was published: ${messageOf(e)}`);
       }
       const containerId = idOf(created);
       if (containerId === undefined || !/^\d+$/.test(containerId)) {
         throw new Error("Meta's response to creating the container had no numeric container id, so nothing was published.");
       }
 
-      await waitForFinished(containerId, token);
+      await waitForFinished(containerId, token, budget, signal);
+
+      // The last checks before the one media_publish request. From here on
+      // a cancel changes nothing: the request runs to its own result.
+      stopIfCanceled(signal, { containerId, lastStatus: "FINISHED" });
+      if (!budget.canPublish()) throw outOfTime(containerId, "FINISHED");
 
       // The single media_publish request. Any failure here, including a
       // 4xx, is reported as an unknown outcome rather than retried.
       let published: any;
       try {
-        published = await graphPost(ctx.fetch, url(`${id}/media_publish`), { creation_id: containerId }, token);
+        published = await graphPost(ctx.fetch, url(`${id}/media_publish`), { creation_id: containerId }, token, PUBLISH_POST_TIMEOUT_MS);
       } catch (e) {
-        throw publishOutcomeUnknown(kind, containerId, `failed: ${e instanceof Error ? e.message : String(e)}`);
+        throw publishOutcomeUnknown(kind, containerId, `failed: ${messageOf(e)}`, e);
       }
       const mediaId = idOf(published);
       if (mediaId === undefined) {
@@ -522,11 +578,16 @@ export function createServer(ctx: ServerContext): McpServer {
         out.note = "Published. Meta returned a non-numeric media id, so its details were not read. Do not publish again.";
         return withWarnings(out, warnings);
       }
+      const detailsTimeout = Math.min(DETAILS_TIMEOUT_MS, budget.remaining());
+      if (detailsTimeout < MIN_REQUEST_MS) {
+        out.note = "Published. Its details were not read because this call's time ran out. Do not publish again.";
+        return withWarnings(out, warnings);
+      }
       try {
-        const details = await graphGet(ctx.fetch, url(mediaId, { fields: PUBLISHED_FIELDS.join(",") }), token, undefined, "publish");
+        const details = await graphGet(ctx.fetch, url(mediaId, { fields: PUBLISHED_FIELDS.join(",") }), token, detailsTimeout, "publish");
         Object.assign(out, pick(details, PUBLISHED_FIELDS.filter((f) => f !== "id")));
       } catch (e) {
-        out.note = `Published, but its details could not be read: ${e instanceof Error ? e.message : String(e)}. Do not publish again.`;
+        out.note = `Published, but its details could not be read: ${messageOf(e)}. Do not publish again.`;
       }
       return withWarnings(out, warnings);
     } finally {
@@ -534,52 +595,77 @@ export function createServer(ctx: ServerContext): McpServer {
     }
   }
 
+  // The publish tools refuse any argument they do not define, so a
+  // misspelled one (captions, alt) is never dropped while the post goes out.
+  // The SDK validates arguments against this schema before the handler
+  // runs; a plain shape of fields would instead strip unknown keys.
+  function strictArgs<T extends z.ZodRawShape>(shape: T) {
+    const accepted = Object.keys(shape).join(", ");
+    return z.strictObject(shape, {
+      error: (issue) =>
+        issue.code === "unrecognized_keys"
+          ? `Unknown argument(s): ${issue.keys.join(", ")}. This tool accepts only: ${accepted}. Nothing was sent.`
+          : undefined,
+    });
+  }
+
   const PUBLIC_WARNING =
     "Posts publicly to the account, and cannot be undone through this server (it has no delete tool). " +
-    "It creates one media container, waits until Meta reports it FINISHED (checked every 2 s for up to 60 s), then sends one publish request; it never retries publishing. " +
+    "It creates one media container, waits until Meta reports it FINISHED (checked every 2 s), then sends one publish request; it never retries publishing. " +
+    `The whole call takes at most about ${PUBLISH_BUDGET_MS / 1000} s: the publish request is sent only if the container is FINISHED within ${(PUBLISH_BUDGET_MS - PUBLISH_RESERVE_MS) / 1000} s of the call starting, otherwise nothing is published and the error names the container and its last status. ` +
+    "If the call is canceled (or the client times out) before the publish request is sent, nothing more is sent and nothing is published. Once it has been sent, a cancel does not stop it, and the post may go out without the result reaching the client: check recent media before calling again. " +
     "If the result says the outcome is unknown, the post may be live: check recent media before calling again. " +
-    "Meta fetches image_url itself, so it must be a publicly reachable https URL to a JPEG (PNG is rejected), at most 8 MB. " +
+    "Meta fetches image_url itself, so it must be a publicly reachable https URL to a JPEG (PNG is rejected), at most 8 MB, with no whitespace, control or invisible characters and no user name or password in it. " +
     "Meta allows 100 published posts per rolling 24 hours (see instagram_publishing_limit). Needs the instagram_content_publish permission. " +
+    "Arguments other than those listed are refused before anything is sent. " +
     "dry_run: true checks the inputs and returns the requests that would be sent, without sending any.";
 
-  server.tool(
+  server.registerTool(
     "instagram_publish_image",
-    `Publish one image to the feed. ${PUBLIC_WARNING} ` +
-      "Feed images: aspect ratio 4:5 to 1.91:1, width 320 to 1440 px. " +
-      `caption: at most ${PUBLISH_CAPTION_MAX} characters (UTF-16 code units, so an emoji counts as 2), ${HASHTAG_MAX} hashtags and ${MENTION_MAX} @-mentions. ` +
-      `alt_text: at most ${ALT_TEXT_MAX} characters.`,
     {
-      image_url: z.string().describe("Public https URL of a JPEG image"),
-      caption: z.string().optional().describe(`Caption, at most ${PUBLISH_CAPTION_MAX} characters, ${HASHTAG_MAX} hashtags, ${MENTION_MAX} @-mentions`),
-      alt_text: z.string().optional().describe(`Alt text for the image, at most ${ALT_TEXT_MAX} characters`),
-      dry_run: z.boolean().optional().describe("Check inputs and show the requests without sending any (default false)"),
+      description:
+        `Publish one image to the feed. ${PUBLIC_WARNING} ` +
+        "Feed images: aspect ratio 4:5 to 1.91:1, width 320 to 1440 px. " +
+        `caption: at most ${PUBLISH_CAPTION_MAX} characters (UTF-16 code units, so an emoji counts as 2), ${HASHTAG_MAX} hashtags and ${MENTION_MAX} @-mentions. ` +
+        `alt_text: at most ${ALT_TEXT_MAX} characters.`,
+      inputSchema: strictArgs({
+        image_url: z.string().describe("Public https URL of a JPEG image"),
+        caption: z.string().optional().describe(`Caption, at most ${PUBLISH_CAPTION_MAX} characters, ${HASHTAG_MAX} hashtags, ${MENTION_MAX} @-mentions`),
+        alt_text: z.string().optional().describe(`Alt text for the image, at most ${ALT_TEXT_MAX} characters`),
+        dry_run: z.boolean().optional().describe("Check inputs and show the requests without sending any (default false)"),
+      }),
     },
-    async ({ image_url, caption, alt_text, dry_run }) => {
+    async ({ image_url, caption, alt_text, dry_run }, extra) => {
+      const budget = new PublishBudget(clock);
       try {
         validateImageUrl(image_url);
         if (caption !== undefined) validateCaption(caption);
         if (alt_text !== undefined) validateAltText(alt_text);
-        return await publish("image", { image_url, caption, alt_text }, dry_run === true);
+        return await publish("image", { image_url, caption, alt_text }, dry_run === true, budget, extra.signal);
       } catch (e) {
-        return errorResult(e, true);
+        return errorResult(e);
       }
     }
   );
 
-  server.tool(
+  server.registerTool(
     "instagram_publish_story",
-    `Publish one image as a Story. ${PUBLIC_WARNING} ` +
-      "Stories take no caption or alt text; 9:16 is recommended. Link, poll and location stickers cannot be added to a Story through the API.",
     {
-      image_url: z.string().describe("Public https URL of a JPEG image"),
-      dry_run: z.boolean().optional().describe("Check inputs and show the requests without sending any (default false)"),
+      description:
+        `Publish one image as a Story. ${PUBLIC_WARNING} ` +
+        "Stories take no caption or alt text (passing either is refused); 9:16 is recommended. Link, poll and location stickers cannot be added to a Story through the API.",
+      inputSchema: strictArgs({
+        image_url: z.string().describe("Public https URL of a JPEG image"),
+        dry_run: z.boolean().optional().describe("Check inputs and show the requests without sending any (default false)"),
+      }),
     },
-    async ({ image_url, dry_run }) => {
+    async ({ image_url, dry_run }, extra) => {
+      const budget = new PublishBudget(clock);
       try {
         validateImageUrl(image_url);
-        return await publish("story", { image_url, media_type: "STORIES" }, dry_run === true);
+        return await publish("story", { image_url, media_type: "STORIES" }, dry_run === true, budget, extra.signal);
       } catch (e) {
-        return errorResult(e, true);
+        return errorResult(e);
       }
     }
   );

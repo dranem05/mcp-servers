@@ -29,13 +29,24 @@ export const REQUEST_TIMEOUT_MS = 30_000;
 
 export const REDACTED = "[redacted]";
 
-// Replaces every occurrence of each secret in text. Secrets shorter than 8
-// characters are ignored so a stray short value can't mangle normal output.
+// Replaces every occurrence of each secret in text, as given and in the
+// two encodings a request carries it in: percent-encoded
+// (encodeURIComponent) and form-encoded (application/x-www-form-urlencoded,
+// as URLSearchParams writes a query string or POST body). Secrets shorter
+// than 8 characters are ignored so a stray short value can't mangle normal
+// output.
 export function redact(text: string, secrets: Iterable<string | undefined>): string {
-  let out = text;
+  const forms = new Set<string>();
   for (const s of secrets) {
-    if (s && s.length >= 8) out = out.split(s).join(REDACTED);
+    if (s && s.length >= 8) {
+      forms.add(s);
+      forms.add(encodeURIComponent(s));
+      forms.add(new URLSearchParams({ s }).toString().slice(2));
+    }
   }
+  // Longest first, so no form is cut through by a shorter one.
+  let out = text;
+  for (const f of [...forms].sort((a, b) => b.length - a.length)) out = out.split(f).join(REDACTED);
   return out;
 }
 
@@ -220,19 +231,22 @@ export async function graphPost(
 }
 
 // Follows paging.next cursors until `max` items are collected, there is no
-// next page, or `maxPages` pages have been read.
+// next page, or `maxPages` pages have been read. `pageTimeout` gives each
+// page request's timeout when it is about to be sent, so a caller with a
+// deadline can shrink it (or throw to stop).
 export async function graphGetPaged(
   fetchFn: FetchLike,
   first: URL,
   token: string,
   max: number,
-  maxPages = 20
+  maxPages = 20,
+  pageTimeout: () => number = () => REQUEST_TIMEOUT_MS
 ): Promise<{ items: any[]; truncated: boolean }> {
   const items: any[] = [];
   let url: URL | undefined = first;
   let pages = 0;
   while (url && items.length < max && pages < maxPages) {
-    const page = await graphGet(fetchFn, url, token);
+    const page = await graphGet(fetchFn, url, token, pageTimeout());
     pages += 1;
     for (const item of Array.isArray(page?.data) ? page.data : []) {
       if (items.length < max) items.push(item);
