@@ -88,3 +88,15 @@ test("PublishBudget cuts each request to the time left before the publish reserv
   assert.equal(b.canPublish(), false);
   assert.equal(b.remaining(), PUBLISH_RESERVE_MS - 1);
 });
+
+test("PublishBudget returns whole-millisecond timeouts on a fractional clock", () => {
+  let now = 1_000.25;
+  const b = new PublishBudget(() => now);
+  const window = PUBLISH_BUDGET_MS - PUBLISH_RESERVE_MS;
+  now += window - 4_977.4;
+  const t = b.requestTimeout(5_000);
+  assert.equal(t, 4_977);
+  assert.ok(Number.isInteger(t));
+  now += 4_977.4 - MIN_REQUEST_MS + 0.5;
+  assert.equal(b.requestTimeout(5_000), undefined, "under MIN_REQUEST_MS is still refused, not rounded up");
+});

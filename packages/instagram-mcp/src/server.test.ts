@@ -1195,6 +1195,32 @@ test("instagram_publishing_limit is a single GET and returns quota_usage and con
   await h.close();
 });
 
+// The real clock (performance.now) returns fractions of a millisecond, and
+// AbortSignal.timeout refuses a non-integer delay, so every timeout cut to
+// the time left has to be a whole number.
+test("a fractional clock still yields whole-millisecond timeouts, so a slow but valid call publishes and reads its details", async () => {
+  const clock = { now: 1000.25 };
+  const route = publishRoute();
+  const h = await harness(
+    (u, c) => {
+      // Leaves a fractional 2999.5 ms before the publish reserve for the status check.
+      if (c.method === "POST" && u.pathname === MEDIA_PATH) clock.now += 24_000.5;
+      // Leaves a fractional 2499.5 ms of the whole budget for the details read.
+      if (c.method === "POST" && u.pathname === PUBLISH_PATH) clock.now += 18_500;
+      return route(u, c);
+    },
+    tokenDir(true),
+    { clock }
+  );
+  const { json, calls, isError, text } = await h.call("instagram_publish_image", { image_url: IMAGE_URL });
+  assert.equal(isError, false, text);
+  assert.equal(publishPosts(calls).length, 1);
+  assert.equal(json.media_id, MEDIA_ID);
+  assert.equal(json.permalink, "https://www.instagram.com/p/AAA/");
+  assert.equal(json.note, undefined);
+  await h.close();
+});
+
 const PUBLISH_TOOLS = new Set(["instagram_publish_image", "instagram_publish_story"]);
 const READ_TOOLS = new Set([
   "instagram_account",

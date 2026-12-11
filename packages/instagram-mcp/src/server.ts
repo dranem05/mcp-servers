@@ -578,7 +578,8 @@ export function createServer(ctx: ServerContext): McpServer {
         out.note = "Published. Meta returned a non-numeric media id, so its details were not read. Do not publish again.";
         return withWarnings(out, warnings);
       }
-      const detailsTimeout = Math.min(DETAILS_TIMEOUT_MS, budget.remaining());
+      // A whole millisecond, as AbortSignal.timeout requires.
+      const detailsTimeout = Math.floor(Math.min(DETAILS_TIMEOUT_MS, budget.remaining()));
       if (detailsTimeout < MIN_REQUEST_MS) {
         out.note = "Published. Its details were not read because this call's time ran out. Do not publish again.";
         return withWarnings(out, warnings);

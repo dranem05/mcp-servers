@@ -43,9 +43,11 @@ export class PublishBudget {
 
   // The timeout for a request made before publishing: `capMs`, cut to the
   // time left before the reserve. Undefined when less than MIN_REQUEST_MS
-  // is left, meaning the request must not be started.
+  // is left, meaning the request must not be started. Rounded down to a
+  // whole millisecond: the clock returns fractions and AbortSignal.timeout
+  // refuses a non-integer delay.
   requestTimeout(capMs: number): number | undefined {
-    const left = Math.min(capMs, this.beforePublish());
+    const left = Math.floor(Math.min(capMs, this.beforePublish()));
     return left >= MIN_REQUEST_MS ? left : undefined;
   }
 
