@@ -235,13 +235,14 @@ export function createServer(ctx: ServerContext): McpServer {
       `Known metrics: ${ACCOUNT_METRICS.join(", ")} (impressions is deprecated and refused). ` +
       "Day metrics use period=day; with metric_type=total_value, total_value.value is the sum over since..until, except reach and accounts_engaged, which count unique accounts. " +
       "Demographics use period=lifetime with timeframe and breakdown. Meta defaults to the last 24 hours when since/until are omitted, can lag up to 48 hours, and leaves out metrics with no data instead of returning 0. " +
+      "In time_series results, each end_time is the start of a Pacific-time day, not its end. " +
       "Returns Meta's data plus a totals map (null where no total was returned).",
     {
       metrics: z.array(z.string().min(1)).min(1).describe("Metric names"),
       period: z.string().optional().describe("day (default) or lifetime"),
       metric_type: z.enum(["total_value", "time_series"]).optional().describe("total_value or time_series"),
-      since: z.string().optional().describe("YYYY-MM-DD (start of day UTC), ISO 8601 with timezone, or unix seconds"),
-      until: z.string().optional().describe("YYYY-MM-DD (end of day UTC, inclusive), ISO 8601 with timezone, or unix seconds"),
+      since: z.string().optional().describe("YYYY-MM-DD (selects that calendar day onward), ISO 8601 with timezone, or unix seconds"),
+      until: z.string().optional().describe("YYYY-MM-DD (that calendar day included), ISO 8601 with timezone, or unix seconds"),
       breakdown: z.string().optional().describe("e.g. follow_type, media_product_type, age, city, country, gender"),
       timeframe: z.string().optional().describe("For demographics, e.g. this_week or this_month"),
     },
@@ -289,7 +290,7 @@ export function createServer(ctx: ServerContext): McpServer {
     "Totals over a Monday-based range (default the whole week, or through yesterday if the week is not over): " +
       `${WEEKLY_SUM_METRICS.join(", ")}, plus follows, unfollows and net from follows_and_unfollows. ` +
       "Reach and accounts_engaged are deliberately not included: they count unique accounts per day, so summing days overcounts and a range total is not comparable week to week. " +
-      "Days are UTC calendar days (the timezone of Meta's day boundary is unverified). Data can lag up to 48 hours; the result carries a note when the range ends that recently. " +
+      "Days are Meta's Pacific-time calendar days, the same dates as given. Data can lag up to 48 hours; the result carries a note when the range ends that recently. " +
       "A null total means Meta returned no data for it (Meta omits a metric instead of returning 0, and omits follows under 100 followers).",
     {
       startMonday: z.string().describe("YYYY-MM-DD, must be a Monday"),

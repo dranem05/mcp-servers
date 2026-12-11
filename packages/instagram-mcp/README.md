@@ -211,33 +211,34 @@ echo of it in an API response or error is replaced with `[redacted]`.
 - **Rate limits** are not documented for this API. Meta's rate-limit error
   codes (4, 17, 32, 613) come back as readable messages.
 
+### Day boundaries
+
+Meta's daily buckets are Pacific-time calendar days. In a `time_series`
+response, each value's `end_time` is the **start** of its Pacific day
+(`08:00:00+0000` in winter, `07:00:00+0000` in summer), not its end. A
+range selects the whole days whose start falls between `since` and
+`until`, so the UTC timestamps this server sends for `YYYY-MM-DD` inputs
+(`since` at 00:00:00 UTC on the first day, `until` at 23:59:59 UTC on the
+last) select exactly those calendar days. Querying a single day with UTC
+or with Pacific bounds returns the same total.
+
+### Checked against the live API
+
+With a Unified login system user token on `v27.0`:
+`me/assigned_instagram_accounts`, the account fields, the media list with
+`since`/`until`/`limit` and paging, `/{ig-user-id}/stories` (an empty list
+when nothing is live), media insights with the FEED and REELS default
+sets, the media `owner` check, account insights with `total_value` and
+`time_series`, the weekly sums, and the `follow_type` split (`FOLLOWER` is
+follows, `NON_FOLLOWER` is unfollows).
+
 ### Not yet verified against the live API
 
-These come from reading Meta's documentation, not from a live account, and
-are kept easy to adjust:
-
-- **Account insights, stories and metric names under Unified login.** The
-  metric names are assumed to match the ones listed above; `/{ig-user-id}/stories`
-  is unconfirmed. If Meta rejects a call, the tool returns Meta's message.
-- **Day boundary timezone.** Weekly and date-only `since`/`until` values
-  use UTC days: `since` is 00:00:00 UTC on the first day and `until` is
-  23:59:59 UTC on the last. The timezone Meta uses for its daily buckets is
-  not documented in what this was built from; compare a week against the
-  Instagram app's insights and adjust `dayRangeToUnix()` in `src/dates.ts`
-  if they disagree. The weekly result shows the exact `since`/`until` it
-  sent.
-- **`follow_type` values.** The weekly split reads `FOLLOWER` as follows
-  and `NON_FOLLOWER` as unfollows; any other value is reported under
-  `other` and not counted.
+- **Default STORY metric set** (`views, reach, replies, shares,
+  total_interactions`): not yet run against a live story.
 - **Media `owner`.** Meta documents `owner` as returned only in some
   cases; when it is missing, `instagram_media_insights` proceeds with a
   warning instead of refusing.
-- **Response field names** for the account (`username`,
-  `followers_count`, `media_count`) and media (`media_product_type`,
-  `permalink`). Fields Meta does not return are left out rather than
-  treated as errors.
-- **Default STORY metric set** (`views, reach, replies, shares,
-  total_interactions`).
 - **Range length:** Meta may cap how long a `since`..`until` range can be
   for account insights. A longer `endDate` is passed through, and Meta's
   error is returned if it refuses.

@@ -1,9 +1,9 @@
 // Date handling for since/until parameters and weekly ranges.
 //
-// Day boundaries are UTC midnight. Which timezone Meta uses for its daily
-// insight buckets is not documented in what this package was built from, so
-// all day-to-timestamp conversion lives in dayRangeToUnix() and can be
-// adjusted in one place.
+// Meta's daily insight buckets are Pacific-time calendar days, and a range
+// selects the whole days whose start falls between since and until. UTC
+// midnight to 23:59:59 UTC therefore selects exactly the requested calendar
+// days. All day-to-timestamp conversion lives in dayRangeToUnix().
 
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 const DAY_S = 24 * 60 * 60;
