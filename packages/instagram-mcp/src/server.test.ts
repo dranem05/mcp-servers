@@ -157,7 +157,7 @@ test("without a recorded id, several assigned accounts is an error naming them a
   const { json, calls, isError } = await h.call("instagram_recent_media");
   assert.equal(isError, true);
   assert.match(json.error, new RegExp(`${FAKE_USERNAME}, ${FAKE_USERNAME_2}`));
-  assert.match(json.error, /save-token .* --account <username-or-id>/);
+  assert.match(json.error, /save-token .* --account <username-or-id> --expires-at <new expiry date>/);
   assert.equal(calls.length, 1);
   await h.close();
 });
@@ -186,6 +186,7 @@ test("under 14 days to expiry: tools still work and carry a warning", async () =
   assert.equal(isError, false);
   assert.equal(json.warnings.length, 1);
   assert.match(json.warnings[0], /5 days left/);
+  assert.match(json.warnings[0], /save-token --slug test --token-dir \S+ --expires-at <new expiry date>/);
   await h.close();
 });
 
@@ -194,7 +195,7 @@ test("past the recorded expiry: an actionable error and no API call", async () =
   const { json, calls, isError } = await h.call("instagram_weekly_metrics", { startMonday: "2026-06-15" });
   assert.equal(isError, true);
   assert.match(json.error, /has passed/);
-  assert.match(json.error, /save-token/);
+  assert.match(json.error, /save-token --slug test --token-dir \S+ --expires-at <new expiry date>/);
   assert.equal(calls.length, 0);
   await h.close();
 });
@@ -229,18 +230,73 @@ test("instagram_media_insights picks default metrics from media_product_type", a
       return undefined;
     });
     const { json, calls } = await h.call("instagram_media_insights", { media_id: "18000000000000001" });
-    assert.equal(p(calls[0], "fields"), "media_type,media_product_type");
+    assert.equal(p(calls[0], "fields"), "media_type,media_product_type,owner");
     assert.equal(p(calls[1], "metric"), expected);
     assert.equal(json.totals.views, 77);
     await h.close();
   }
 });
 
-test("instagram_media_insights with explicit metrics skips the lookup; impressions and bad ids are refused", async () => {
-  const h = await harness((u) => (u.pathname.endsWith("/insights") ? { body: { data: [] } } : undefined));
+const mediaRoute = (media: Record<string, unknown>): Route => (u) => {
+  if (u.pathname === "/v27.0/me/assigned_instagram_accounts") return { body: { data: [{ id: FAKE_USER_ID, username: FAKE_USERNAME }, { id: FAKE_USER_ID_2, username: FAKE_USERNAME_2 }] } };
+  if (u.pathname === "/v27.0/18000000000000001") return { body: { id: "18000000000000001", ...media } };
+  if (u.pathname === "/v27.0/18000000000000001/insights") return { body: { data: [{ name: "reach", values: [{ value: 5 }] }] } };
+  return undefined;
+};
+
+test("instagram_media_insights reads media owned by the recorded account, with no ownership warning", async () => {
+  const h = await harness(mediaRoute({ media_product_type: "FEED", owner: { id: FAKE_USER_ID } }));
+  const { json, calls, isError } = await h.call("instagram_media_insights", { media_id: "18000000000000001", metrics: ["reach"] });
+  assert.equal(isError, false);
+  assert.deepEqual(calls.map((c) => c.url.pathname), ["/v27.0/18000000000000001", "/v27.0/18000000000000001/insights"]);
+  assert.equal(json.totals.reach, 5);
+  assert.equal(json.warnings, undefined);
+  await h.close();
+});
+
+test("instagram_media_insights refuses media owned by another account, before reading its insights", async () => {
+  const h = await harness(mediaRoute({ media_product_type: "FEED", owner: { id: FAKE_USER_ID_2 } }));
+  for (const args of [{}, { metrics: ["reach"] }]) {
+    const { json, calls, isError } = await h.call("instagram_media_insights", { media_id: "18000000000000001", ...args });
+    assert.equal(isError, true);
+    assert.match(json.error, new RegExp(`belongs to Instagram account id ${FAKE_USER_ID_2}, not the account this server reads \\(id ${FAKE_USER_ID}`));
+    assert.deepEqual(calls.map((c) => c.url.pathname), ["/v27.0/18000000000000001"]);
+  }
+  await h.close();
+});
+
+test("instagram_media_insights warns when Meta returns no owner", async () => {
+  const h = await harness(mediaRoute({ media_product_type: "FEED" }));
+  const { json, isError } = await h.call("instagram_media_insights", { media_id: "18000000000000001", metrics: ["reach"] });
+  assert.equal(isError, false);
+  assert.equal(json.totals.reach, 5);
+  assert.ok(json.warnings.some((w: string) => /did not return the owner of media 18000000000000001/.test(w)));
+  await h.close();
+});
+
+test("instagram_media_insights without a recorded id resolves the account like the other tools", async () => {
+  const several = await harness(mediaRoute({ owner: { id: FAKE_USER_ID } }), tokenDir(true, { userId: false }));
+  const r1 = await several.call("instagram_media_insights", { media_id: "18000000000000001" });
+  assert.equal(r1.isError, true);
+  assert.match(r1.json.error, /can read 2 Instagram accounts/);
+  assert.deepEqual(r1.calls.map((c) => c.url.pathname), ["/v27.0/me/assigned_instagram_accounts"]);
+  await several.close();
+
+  const single = await harness((u) => {
+    if (u.pathname === "/v27.0/me/assigned_instagram_accounts") return { body: { data: [{ id: FAKE_USER_ID_2, username: FAKE_USERNAME_2 }] } };
+    return mediaRoute({ owner: { id: FAKE_USER_ID } })(u);
+  }, tokenDir(true, { userId: false }));
+  const r2 = await single.call("instagram_media_insights", { media_id: "18000000000000001" });
+  assert.equal(r2.isError, true);
+  assert.match(r2.json.error, new RegExp(`not the account this server reads \\(id ${FAKE_USER_ID_2}`));
+  await single.close();
+});
+
+test("instagram_media_insights with explicit metrics uses them as given; impressions and bad ids are refused", async () => {
+  const h = await harness(mediaRoute({ media_product_type: "REELS", owner: { id: FAKE_USER_ID } }));
   const r1 = await h.call("instagram_media_insights", { media_id: "18000000000000001", metrics: ["ig_reels_avg_watch_time", "reach"] });
-  assert.equal(r1.calls.length, 1);
-  assert.equal(p(r1.calls[0], "metric"), "ig_reels_avg_watch_time,reach");
+  assert.equal(r1.calls.length, 2);
+  assert.equal(p(r1.calls[1], "metric"), "ig_reels_avg_watch_time,reach");
   const r2 = await h.call("instagram_media_insights", { media_id: "18000000000000001", metrics: ["impressions"] });
   assert.match(r2.text, /deprecated/);
   assert.equal(r2.calls.length, 0);
@@ -380,6 +436,36 @@ test("a Meta error that echoes the token is redacted in tool output", async () =
     assert.match(text, /\[redacted\]/);
     assert.ok(!text.includes(FAKE_TOKEN), `${tool} leaked the token`);
   }
+  await h.close();
+});
+
+test("Meta's 190 in a tool result carries the save-token command, with --expires-at only when an expiry is recorded", async () => {
+  const route: Route = () => ({ status: 400, body: { error: { message: "Error validating access token", code: 190 } } });
+  const dated = await harness(route, tokenDir(true, { expiresInDays: 59 }));
+  const r1 = await dated.call("instagram_account");
+  assert.match(r1.json.error, /Hint: The access token is invalid or expired/);
+  assert.match(r1.json.error, /Then run: pbpaste \| instagram-mcp save-token --slug test --token-dir \S+ --expires-at <new expiry date>/);
+  assert.match(r1.json.error, /Pass the new token's expiry as --expires-at/);
+  await dated.close();
+
+  const undated = await harness(route, tokenDir(true, { expiresInDays: null }));
+  const r2 = await undated.call("instagram_account");
+  assert.match(r2.json.error, /Then run: pbpaste \| instagram-mcp save-token --slug test --token-dir \S+$/);
+  await undated.close();
+});
+
+test("code 100 on the recorded account id adds the no-longer-assigned hint; on a media id it does not", async () => {
+  const route: Route = () => ({ status: 400, body: { error: { message: "Unsupported get request.", code: 100, error_subcode: 33 } } });
+  const h = await harness(route);
+  for (const tool of ["instagram_account", "instagram_recent_media", "instagram_stories"]) {
+    const { json } = await h.call(tool);
+    assert.match(json.error, new RegExp(`recorded account \\(id ${FAKE_USER_ID}\\) may no longer be assigned to this token`), tool);
+    assert.match(json.error, /re-run save-token .*save-token --slug test/, tool);
+  }
+  const insights = await h.call("instagram_account_insights", { metrics: ["views"] });
+  assert.match(insights.json.error, /may no longer be assigned/);
+  const media = await h.call("instagram_media_insights", { media_id: "18000000000000001", metrics: ["reach"] });
+  assert.doesNotMatch(media.json.error, /may no longer be assigned/);
   await h.close();
 });
 

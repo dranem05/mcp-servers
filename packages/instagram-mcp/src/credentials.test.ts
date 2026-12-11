@@ -8,6 +8,7 @@ import {
   credentialsPath,
   expiryStatus,
   readCredentials,
+  renewCommand,
   saveTokenCommand,
   TokenManager,
   writeCredentialsAtomic,
@@ -109,7 +110,8 @@ test("a token with under 14 days left warns with the days left and the fix", () 
   assert.equal(state.warnings.length, 1);
   assert.match(state.warnings[0], /5 days left/);
   assert.match(state.warnings[0], /Generate a new token/);
-  assert.match(state.warnings[0], /save-token --slug test/);
+  assert.match(state.warnings[0], /save-token --slug test --token-dir \S+ --expires-at <new expiry date>/);
+  assert.match(state.warnings[0], /Pass the new token's expiry as --expires-at/);
   assert.ok(!state.warnings[0].includes(FAKE_TOKEN));
 });
 
@@ -117,14 +119,32 @@ test("a token past its recorded expiry gives an actionable error", () => {
   assert.throws(() => withCreds(creds(-DAY)).get(), (e: Error) => {
     assert.match(e.message, /recorded expiry .* has passed/);
     assert.match(e.message, /Generate a new token in the Meta App Dashboard/);
-    assert.match(e.message, /save-token --slug test/);
+    assert.match(e.message, /save-token --slug test --token-dir \S+ --expires-at <new expiry date>/);
+    assert.match(e.message, /Pass the new token's expiry as --expires-at/);
     assert.ok(!e.message.includes(FAKE_TOKEN));
     return true;
   });
 });
 
-test("an invalid expires_at is rejected", () => {
-  assert.throws(() => withCreds({ ...creds(null), expires_at: "soon" }).get(), /invalid expires_at/);
+test("renewCommand adds --expires-at and its explanation only when the current token has an expiry", () => {
+  assert.equal(renewCommand("s", undefined, false), "pbpaste | instagram-mcp save-token --slug s");
+  assert.equal(renewCommand("s", undefined, false, " --account <username-or-id>"), "pbpaste | instagram-mcp save-token --slug s --account <username-or-id>");
+  const withExpiry = renewCommand("s", undefined, true, " --account <username-or-id>");
+  assert.match(withExpiry, /^pbpaste \| instagram-mcp save-token --slug s --account <username-or-id> --expires-at <new expiry date>\n/);
+  assert.match(withExpiry, /no known expiry and expiry checks stop/);
+});
+
+test("expires_at must be strict ISO 8601 with a timezone, or null", () => {
+  for (const bad of ["soon", "2026-08-14", "2026-08-14T10:00:00", "2026-08-14 10:00:00Z", "Aug 14 2026", "2026-02-30T10:00:00Z", 1786000000]) {
+    assert.throws(
+      () => withCreds({ ...creds(null), expires_at: bad as any }).get(),
+      (e: Error) => /invalid expires_at \(expected an ISO 8601 date-time with a timezone, or null\)/.test(e.message) && /--expires-at <new expiry date>/.test(e.message),
+      String(bad)
+    );
+  }
+  for (const good of ["2026-08-14T10:00:00Z", "2026-08-14T10:00:00.000+02:00", "2026-08-14T10:00-0400"]) {
+    assert.equal(withCreds({ ...creds(null), expires_at: good }).get().creds.expires_at, good);
+  }
 });
 
 test("the token manager remembers every token it read, for redaction", () => {

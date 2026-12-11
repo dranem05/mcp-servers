@@ -62,7 +62,7 @@ function hintFor(code: number | undefined, subcode: number | undefined, message:
     case 613:
       return "Rate limited: too many calls within the last hour. Wait and retry.";
     case 190:
-      return "The access token is invalid or expired. Generate a new token in the Meta App Dashboard, then run `instagram-mcp save-token --slug <slug>` with the token on stdin.";
+      return "The access token is invalid or expired. Generate a new token in the Meta App Dashboard (your app's Unified login configuration > Generate access tokens > Generate token) and save it with instagram-mcp save-token.";
     case 10:
       return "Permission denied. The token needs the instagram_basic and instagram_manage_insights permissions.";
     case 100:

@@ -95,8 +95,16 @@ test("no assigned account: clear error, nothing written", async () => {
 test("--expires-at is stored as ISO and printed; a past date is refused", async () => {
   const dated = await run(FAKE_TOKEN, one, { expiresAt: "2026-08-14" });
   assert.equal(dated.code, 0);
-  assert.equal(dated.saved.expires_at, "2026-08-14T00:00:00.000Z");
-  assert.equal(dated.out, `Saved Instagram token for ${FAKE_USERNAME}, expires 2026-08-14T00:00:00.000Z.`);
+  assert.equal(dated.saved.expires_at, "2026-08-14T23:59:59.000Z", "a date means the end of that day, UTC");
+  assert.equal(dated.out, `Saved Instagram token for ${FAKE_USERNAME}, expires 2026-08-14T23:59:59.000Z.`);
+
+  const today = await run(FAKE_TOKEN, one, { expiresAt: "2026-06-15" });
+  assert.equal(today.code, 0, today.err);
+  assert.equal(today.saved.expires_at, "2026-06-15T23:59:59.000Z");
+
+  const yesterday = await run(FAKE_TOKEN, one, { expiresAt: "2026-06-14" });
+  assert.equal(yesterday.code, 1);
+  assert.match(yesterday.err, /already past/);
 
   const withTime = await run(FAKE_TOKEN, one, { expiresAt: "2026-08-14T09:00:00-04:00" });
   assert.equal(withTime.saved.expires_at, "2026-08-14T13:00:00.000Z");

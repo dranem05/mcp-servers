@@ -25,11 +25,12 @@ export interface SavedToken {
   path: string;
 }
 
-// Parses --expires-at: YYYY-MM-DD (00:00 UTC that day), an ISO 8601
-// date-time with a timezone, or blank for no known expiry.
+// Parses --expires-at: YYYY-MM-DD (the end of that day, 23:59:59 UTC, so
+// today's date is accepted), an ISO 8601 date-time with a timezone, or blank
+// for no known expiry.
 export function parseExpiresAt(value: string | undefined, now: Date): string | null {
   if (value === undefined || value.trim() === "") return null;
-  const iso = new Date(toUnix("--expires-at", value, "start") * 1000).toISOString();
+  const iso = new Date(toUnix("--expires-at", value, "end") * 1000).toISOString();
   if (Date.parse(iso) <= now.getTime()) throw new Error(`--expires-at ${value} is already past.`);
   return iso;
 }

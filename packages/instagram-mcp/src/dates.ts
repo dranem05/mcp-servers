@@ -12,13 +12,34 @@ export function isDateOnly(value: string): boolean {
   return DATE_RE.test(value);
 }
 
+function isRealDate(value: string): boolean {
+  if (!DATE_RE.test(value)) return false;
+  const d = new Date(`${value}T00:00:00Z`);
+  return !Number.isNaN(d.getTime()) && d.toISOString().slice(0, 10) === value;
+}
+
 // Throws unless value is a real calendar date in YYYY-MM-DD form.
 export function assertDate(name: string, value: string): void {
   if (!DATE_RE.test(value)) throw new Error(`${name} must be YYYY-MM-DD, got: ${value}`);
-  const d = new Date(`${value}T00:00:00Z`);
-  if (Number.isNaN(d.getTime()) || d.toISOString().slice(0, 10) !== value) {
-    throw new Error(`${name} is not a real calendar date: ${value}`);
-  }
+  if (!isRealDate(value)) throw new Error(`${name} is not a real calendar date: ${value}`);
+}
+
+const ISO_DATE_TIME_RE = /^(\d{4}-\d{2}-\d{2})T(\d{2}):(\d{2})(?::(\d{2})(?:\.\d+)?)?(Z|[+-](\d{2}):?(\d{2}))$/;
+
+export function isIsoDateTimeShape(value: string): boolean {
+  return ISO_DATE_TIME_RE.test(value);
+}
+
+// Epoch milliseconds for a strict ISO 8601 date-time with a timezone, or
+// NaN for anything else. Date.parse rolls impossible values over (or
+// rejects them only on some engines), so each part is checked first.
+export function isoDateTimeToMs(value: string): number {
+  const m = ISO_DATE_TIME_RE.exec(value);
+  if (!m) return NaN;
+  const [, date, hh, mm, ss, , offH, offM] = m;
+  const inRange =
+    isRealDate(date) && Number(hh) <= 23 && Number(mm) <= 59 && Number(ss ?? 0) <= 59 && Number(offH ?? 0) <= 14 && Number(offM ?? 0) <= 59;
+  return inRange ? Date.parse(value) : NaN;
 }
 
 export function addDays(dateStr: string, days: number): string {
@@ -61,16 +82,10 @@ export function toUnix(name: string, value: string, edge: "start" | "end"): numb
     const r = dayRangeToUnix(v, v);
     return edge === "start" ? r.since : r.until;
   }
-  const m = /^(\d{4}-\d{2}-\d{2})T(\d{2}):(\d{2})(?::(\d{2})(?:\.\d+)?)?(Z|[+-](\d{2}):?(\d{2}))$/.exec(v);
-  if (m) {
-    // Date.parse rolls impossible values over (or rejects them only on some
-    // engines), so check each part against the input first.
-    const [, date, hh, mm, ss, , offH, offM] = m;
-    assertDate(name, date);
-    const inRange = Number(hh) <= 23 && Number(mm) <= 59 && Number(ss ?? 0) <= 59 && Number(offH ?? 0) <= 14 && Number(offM ?? 0) <= 59;
-    const ms = Date.parse(v);
-    if (inRange && !Number.isNaN(ms)) return Math.floor(ms / 1000);
-    throw new Error(`${name} is not a real date-time: ${value}`);
+  if (isIsoDateTimeShape(v)) {
+    const ms = isoDateTimeToMs(v);
+    if (Number.isNaN(ms)) throw new Error(`${name} is not a real date-time: ${value}`);
+    return Math.floor(ms / 1000);
   }
   throw new Error(`${name} must be YYYY-MM-DD, an ISO 8601 date-time with a timezone, or unix seconds; got: ${value}`);
 }

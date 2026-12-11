@@ -1,8 +1,8 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
-import { expiryStatus, saveTokenCommand, TokenManager } from "./credentials.js";
+import { expiryStatus, TokenManager } from "./credentials.js";
 import { chooseAccount, listAssignedAccounts } from "./accounts.js";
-import { buildUrl, FetchLike, graphGet, graphGetPaged, Params, redact } from "./graph.js";
+import { buildUrl, FetchLike, graphGet, graphGetPaged, InstagramApiError, Params, redact } from "./graph.js";
 import { resolveWeeklyRange, toUnix, withinLagWindow } from "./dates.js";
 import {
   ACCOUNT_METRICS,
@@ -56,8 +56,22 @@ export function createServer(ctx: ServerContext): McpServer {
     return { content: [{ type: "text" as const, text: redact(text, tokens.knownSecrets()) }] };
   }
 
-  function errorResult(e: unknown) {
-    return { ...result({ error: e instanceof Error ? e.message : String(e) }), isError: true };
+  // An error's message plus the save-token command that fits the current
+  // credentials file. `onAccount` marks calls on the account id path.
+  function explain(e: unknown, onAccount: boolean): string {
+    let msg = e instanceof Error ? e.message : String(e);
+    if (e instanceof InstagramApiError && e.code === 190) {
+      msg += `\nThen run: ${tokens.renewCommand()}`;
+    }
+    const recorded = tokens.recordedUserId();
+    if (e instanceof InstagramApiError && e.code === 100 && onAccount && recorded) {
+      msg += `\nThe recorded account (id ${recorded}) may no longer be assigned to this token. If so, re-run save-token to pick an assigned account: ${tokens.renewCommand()}`;
+    }
+    return msg;
+  }
+
+  function errorResult(e: unknown, onAccount = false) {
+    return { ...result({ error: explain(e, onAccount) }), isError: true };
   }
 
   function withWarnings(data: Record<string, unknown>, warnings: string[]) {
@@ -72,7 +86,7 @@ export function createServer(ctx: ServerContext): McpServer {
   async function userId(token: string, recorded?: string): Promise<string> {
     if (recorded) return recorded;
     const accounts = await listAssignedAccounts(ctx.fetch, ctx.apiVersion, token);
-    const choose = `re-run save-token with --account <username-or-id> to record which one to use: ${saveTokenCommand(ctx.slug, ctx.tokenDirIsDefault ? undefined : ctx.tokenDir)} --account <username-or-id>`;
+    const choose = `re-run save-token with --account <username-or-id> to record which one to use: ${tokens.renewCommand(" --account <username-or-id>")}`;
     return chooseAccount(accounts, undefined, choose).id;
   }
 
@@ -100,7 +114,7 @@ export function createServer(ctx: ServerContext): McpServer {
           warnings
         );
       } catch (e) {
-        return errorResult(e);
+        return errorResult(e, true);
       }
     }
   );
@@ -136,7 +150,7 @@ export function createServer(ctx: ServerContext): McpServer {
         });
         return withWarnings({ count: media.length, moreAvailable: truncated, media }, warnings);
       } catch (e) {
-        return errorResult(e);
+        return errorResult(e, true);
       }
     }
   );
@@ -158,7 +172,7 @@ export function createServer(ctx: ServerContext): McpServer {
         const stories = items.map((s) => pick(s, MEDIA_FIELDS));
         return withWarnings({ count: stories.length, stories }, warnings);
       } catch (e) {
-        return errorResult(e);
+        return errorResult(e, true);
       }
     }
   );
@@ -167,7 +181,7 @@ export function createServer(ctx: ServerContext): McpServer {
     "instagram_media_insights",
     "Insights for one post, reel or story, from /{ig-media-id}/insights. " +
       `Known metrics: ${MEDIA_METRICS.join(", ")}; which apply depends on the media type (FEED, REELS, STORY). ` +
-      "With no metrics given, looks up the media type and requests a safe default set for it. An unsupported metric makes Meta reject the whole request.",
+      "Checks first that the media belongs to the account this server reads. With no metrics given, requests a safe default set for the media type. An unsupported metric makes Meta reject the whole request.",
     {
       media_id: z.string().regex(/^\d+$/, "media_id must be a numeric Instagram media id").describe("Instagram media id"),
       metrics: z.array(z.string().min(1)).min(1).optional().describe("Metric names; omit for the default set"),
@@ -175,18 +189,27 @@ export function createServer(ctx: ServerContext): McpServer {
     async ({ media_id, metrics }) => {
       try {
         if (metrics) assertNoDeprecatedMetrics(metrics);
-        const { creds, warnings } = tokens.get();
-        let productType: string | undefined;
-        let chosen = metrics;
-        if (!chosen) {
-          const media = await graphGet(
-            ctx.fetch,
-            url(media_id, { fields: "media_type,media_product_type" }),
-            creds.access_token
+        const { creds, warnings: tokenWarnings } = tokens.get();
+        const warnings = [...tokenWarnings];
+        const id = await userId(creds.access_token, creds.user_id);
+        // A token can read every account assigned to it, so a media id from
+        // another of those accounts would otherwise be answered silently.
+        const media = await graphGet(
+          ctx.fetch,
+          url(media_id, { fields: "media_type,media_product_type,owner" }),
+          creds.access_token
+        );
+        const ownerId = media?.owner?.id !== undefined && media?.owner?.id !== null ? String(media.owner.id) : undefined;
+        if (ownerId !== undefined && ownerId !== id) {
+          throw new Error(
+            `Media ${media_id} belongs to Instagram account id ${ownerId}, not the account this server reads (id ${id}${creds.user_id && creds.username ? `, ${creds.username}` : ""}).`
           );
-          productType = typeof media?.media_product_type === "string" ? media.media_product_type : undefined;
-          chosen = (productType && DEFAULT_MEDIA_METRICS[productType]) || FALLBACK_MEDIA_METRICS;
         }
+        if (ownerId === undefined) {
+          warnings.push(`Meta did not return the owner of media ${media_id}, so it could not be checked that the media belongs to account id ${id}.`);
+        }
+        const productType = typeof media?.media_product_type === "string" ? media.media_product_type : undefined;
+        const chosen = metrics ?? ((productType && DEFAULT_MEDIA_METRICS[productType]) || FALLBACK_MEDIA_METRICS);
         const body = await graphGet(ctx.fetch, url(`${media_id}/insights`, { metric: chosen.join(",") }), creds.access_token);
         const { totals, noData } = parseTotals(body, chosen);
         return withWarnings(
@@ -256,7 +279,7 @@ export function createServer(ctx: ServerContext): McpServer {
           warnings
         );
       } catch (e) {
-        return errorResult(e);
+        return errorResult(e, true);
       }
     }
   );
@@ -302,7 +325,7 @@ export function createServer(ctx: ServerContext): McpServer {
           follows = parseFollowsBreakdown(followsBody);
         } catch (e) {
           followsFailed = true;
-          notes.push(`follows_and_unfollows request failed, so follows is null: ${e instanceof Error ? e.message : String(e)}`);
+          notes.push(`follows_and_unfollows request failed, so follows is null: ${explain(e, true)}`);
         }
 
         if (withinLagWindow(range.endDate, now)) {
@@ -330,7 +353,7 @@ export function createServer(ctx: ServerContext): McpServer {
           warnings
         );
       } catch (e) {
-        return errorResult(e);
+        return errorResult(e, true);
       }
     }
   );
