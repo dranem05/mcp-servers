@@ -18,7 +18,7 @@ come back flagged `isError`.
 | `instagram_account` | user_id, username, followers_count and media_count for the account the token reads, plus when the stored token expires (`null` when no expiry is known). Also the quickest "which account am I reading?" check. |
 | `instagram_recent_media` | Recent posts and reels, newest first: id, permalink, timestamp, media_type, media_product_type and caption (truncated to 200 characters). Params: `since`, `until` (YYYY-MM-DD, ISO 8601 with a timezone, or unix seconds), `limit` (default 10, max 100), `include_caption` (default true). Follows the API's paging cursors. Stories are not in this list. |
 | `instagram_stories` | Stories live right now (stories last 24 hours): id, permalink when present, timestamp, media_type. |
-| `instagram_media_insights` | Insights for one post, reel or story. Params: `media_id`, `metrics` (optional). With no metrics, it reads the media's `media_product_type` and requests a default set: `views, reach, likes, comments, shares, saved, total_interactions` for FEED and REELS (and when the type is unknown), `views, reach, replies, shares, total_interactions` for STORY. |
+| `instagram_media_insights` | Insights for one post, reel or story. Params: `media_id`, `metrics` (optional). It first reads the media's `owner` and refuses media that belongs to a different account than the one this server reads (a token can read every account assigned to it); when Meta returns no owner, the result carries a warning that ownership could not be checked. With no metrics, it uses the media's `media_product_type` and requests a default set: `views, reach, likes, comments, shares, saved, total_interactions` for FEED and REELS (and when the type is unknown), `views, reach, replies, shares, total_interactions` for STORY. |
 | `instagram_account_insights` | Thin passthrough to `/{ig-user-id}/insights`: `metrics` (array), `period` (default `day`), `metric_type` (`total_value` or `time_series`), `since`, `until`, `breakdown`, `timeframe`. Returns Meta's `data` plus a `totals` map, and a follows/unfollows split when you ask for `follows_and_unfollows` with `breakdown: "follow_type"`. |
 | `instagram_weekly_metrics` | Totals for a Monday-based range: `views, total_interactions, likes, comments, shares, saves`, plus `follows`, `unfollows` and `net`. Params: `startMonday` (must be a Monday), `endDate` (optional, inclusive; defaults to that week's Sunday, or yesterday if the week is not over). |
 
@@ -90,7 +90,7 @@ never appears in your shell history:
 ```bash
 pbpaste | instagram-mcp save-token --slug mine
 # token that expires: add --expires-at with the date the configuration gave it
-pbpaste | instagram-mcp save-token --slug mine --expires-at 2026-03-06
+pbpaste | instagram-mcp save-token --slug mine --expires-at 2027-03-06
 # or: pbpaste | node /path/to/instagram-mcp/dist/index.js save-token --slug mine
 ```
 
@@ -105,12 +105,15 @@ assigned account's `id` is the professional account id the tools use.
 
 - **One account:** it is recorded.
 - **Several:** pass `--account <username-or-id>` to choose; the error
-  lists the usernames.
+  lists the usernames. The value is matched as an exact id first, then as
+  a case-insensitive username; a leading `@` means username only.
 - **None:** the account is not assigned to this app's configuration; add
   it under Generate access tokens > Add account and generate a new token.
 
-`--expires-at` takes `YYYY-MM-DD` (00:00 UTC that day) or an ISO 8601
-date-time with a timezone. Leave it out for a token that never expires.
+`--expires-at` takes `YYYY-MM-DD` (the end of that day, 23:59:59 UTC, so
+today's date is accepted) or an ISO 8601 date-time with a timezone. Leave
+it out for a token that never expires. In the credentials file,
+`expires_at` must be an ISO 8601 date-time with a timezone, or `null`.
 
 It writes `~/.config/instagram-mcp/instagram-<slug>-credentials.json` with
 mode 0600:
@@ -165,7 +168,10 @@ token has been saved; tool calls report what is missing and the command
 that fixes it. The credentials file is read on each call, so a newly saved
 token takes effect without a restart. If the file has no `user_id`, the
 server looks the account up the same way `save-token` does, and asks you
-to re-run `save-token --account` when the token can read several.
+to re-run `save-token --account` when the token can read several. If a
+call on the recorded account id fails with Meta's code 100, the error adds
+that the account may no longer be assigned to this token, with the
+`save-token` command to pick an assigned one.
 
 ## Token expiry
 
@@ -178,7 +184,11 @@ login configuration. The server does not refresh tokens.
 - **Past `expires_at`:** tool calls return an error: generate a new token
   in the App Dashboard and run `save-token` again.
 - **Meta rejects the token** (error code 190) at any time: the error says
-  the token is invalid or expired and to generate a new one.
+  the token is invalid or expired, and gives the `save-token` command.
+
+While the current token has an `expires_at`, every suggested `save-token`
+command includes `--expires-at <new expiry date>`: without it the new token
+would be saved with no known expiry, and these checks would stop.
 
 The token is never written to a tool result, an error or a log line; any
 echo of it in an API response or error is replaced with `[redacted]`.
@@ -219,6 +229,9 @@ are kept easy to adjust:
 - **`follow_type` values.** The weekly split reads `FOLLOWER` as follows
   and `NON_FOLLOWER` as unfollows; any other value is reported under
   `other` and not counted.
+- **Media `owner`.** Meta documents `owner` as returned only in some
+  cases; when it is missing, `instagram_media_insights` proceeds with a
+  warning instead of refusing.
 - **Response field names** for the account (`username`,
   `followers_count`, `media_count`) and media (`media_product_type`,
   `permalink`). Fields Meta does not return are left out rather than
