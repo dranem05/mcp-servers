@@ -22,12 +22,39 @@ import {
   LATENCY_PREFERENCES,
   liveChatIdOf,
 } from "./broadcast.js";
+import { defaultFetch, FetchLike, NoResponseError, apiError, readJson, redact, send } from "./http.js";
+import { UploadStore } from "./upload-state.js";
+import {
+  buildSessionStart,
+  checkVideoFile,
+  chunkBytesFor,
+  DEFAULT_CHUNK_MIB,
+  MAX_CHUNK_MIB,
+  MAX_TAGS_LENGTH,
+  PUBLISH_AT_MIN_LEAD_MS,
+  tokenWithin,
+  UPLOAD_BUDGET_MS,
+  UploadBudget,
+  validateVideoUpload,
+  VideoUploader,
+} from "./video-upload.js";
+import { buildCaptionInsert, captionsListUrl, loadCaptionFile, MAX_CAPTION_NAME_BYTES, validateCaptionInput } from "./captions.js";
+import { assertPlaylistId, playlistItemInsert, playlistItemsListUrl } from "./playlist.js";
 
 export interface ServerContext {
   getAuth: () => YouTubeAuth;
   // Scopes granted on the current credentials, per the credentials file
   // (see auth.ts). Used for pre-flight scope checks on write tools.
   getScopes: () => string[];
+  // Where the upload tools record their uploads (see upload-state.ts). The
+  // upload tools refuse to run without it.
+  uploadStatePath?: string;
+  // Test seams for the upload tools; real implementations by default.
+  fetch?: FetchLike;
+  // Milliseconds from a monotonic clock, for each call's time budget.
+  clock?: () => number;
+  sleep?: (ms: number) => Promise<void>;
+  now?: () => Date;
 }
 
 function textResult(data: unknown): { content: Array<{ type: "text"; text: string }> } {
@@ -65,9 +92,12 @@ function mondayOf(dateStr: string): string {
 // OAuth scopes for the write tools, per each method's documented scope
 // list. `comments.insert`/`comments.update` accept exactly one scope
 // (force-ssl); `videos.update` accepts youtube, youtubepartner or force-ssl;
-// `thumbnails.set` also accepts youtube.upload; `liveBroadcasts.update`,
-// `liveChatModerators.insert` and `liveChatModerators.delete` accept youtube
-// or force-ssl. See each tool's assertScope() call.
+// `thumbnails.set` and `videos.insert` also accept youtube.upload;
+// `liveBroadcasts.update`, `liveChatModerators.insert` and
+// `liveChatModerators.delete` accept youtube or force-ssl;
+// `playlistItems.insert` accepts youtube, youtubepartner or force-ssl;
+// `captions.insert` accepts only youtubepartner or force-ssl. See each
+// tool's assertScope() call.
 const SCOPE_FORCE_SSL = "https://www.googleapis.com/auth/youtube.force-ssl";
 const SCOPE_YOUTUBE = "https://www.googleapis.com/auth/youtube";
 const SCOPE_YOUTUBE_PARTNER = "https://www.googleapis.com/auth/youtubepartner";
@@ -640,6 +670,458 @@ export function createServer(ctx: ServerContext): McpServer {
       }
     }
   );
+
+  // Upload tools. These send their requests with fetch (see http.ts) so that
+  // each one is bounded by the call's budget and stops on cancel. Every
+  // result and error from them passes through redaction of the access token
+  // and every upload session URI known to this server.
+  const fetchFn = ctx.fetch ?? defaultFetch;
+  const clock = ctx.clock ?? (() => performance.now());
+  const sleep = ctx.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
+  const now = ctx.now ?? (() => new Date());
+  const secrets = new Set<string>();
+  let store: UploadStore | undefined;
+  let uploader: VideoUploader | undefined;
+
+  function getUploader(): { store: UploadStore; uploader: VideoUploader } {
+    if (!ctx.uploadStatePath) {
+      throw new Error("This server has no upload state file configured, so it cannot track uploads. Nothing was sent.");
+    }
+    store ??= new UploadStore(ctx.uploadStatePath, now);
+    uploader ??= new VideoUploader({ fetch: fetchFn, getToken, store, clock, sleep, now, secrets });
+    return { store, uploader };
+  }
+
+  async function getToken(): Promise<string> {
+    const res = await ctx.getAuth().getAccessToken();
+    if (!res.token) throw new Error("The credentials did not yield an access token.");
+    return res.token;
+  }
+
+  function knownSecrets(): string[] {
+    const out = [...secrets];
+    try {
+      if (store) out.push(...store.allSessionUris());
+    } catch {
+      // An unreadable state file has no URIs to add; the pattern redaction
+      // still covers upload_id values.
+    }
+    return out;
+  }
+
+  function safeResult(data: unknown): { content: Array<{ type: "text"; text: string }> } {
+    const text = typeof data === "string" ? data : JSON.stringify(data, null, 2);
+    return { content: [{ type: "text" as const, text: redact(text, knownSecrets()) }] };
+  }
+
+  function safeError(e: unknown): { content: Array<{ type: "text"; text: string }> } {
+    return safeResult({ error: e instanceof Error ? e.message : String(e) });
+  }
+
+  // The upload tools refuse any argument they do not define, so a misspelled
+  // one (privacy, publish_at) is never dropped while the upload goes ahead.
+  // The SDK validates arguments against this schema before the handler runs;
+  // a plain shape of fields would instead strip unknown keys.
+  function strictArgs<T extends z.ZodRawShape>(shape: T) {
+    const accepted = Object.keys(shape).join(", ");
+    return z.strictObject(shape, {
+      error: (issue) =>
+        issue.code === "unrecognized_keys"
+          ? `Unknown argument(s): ${issue.keys.join(", ")}. This tool accepts only: ${accepted}. Nothing was sent.`
+          : undefined,
+    });
+  }
+
+  const VIDEO_UPLOAD_SCOPES = [SCOPE_YOUTUBE, SCOPE_FORCE_SSL, SCOPE_YOUTUBE_PARTNER, SCOPE_YOUTUBE_UPLOAD];
+  const CAPTION_SCOPES = [SCOPE_FORCE_SSL, SCOPE_YOUTUBE_PARTNER];
+  const PLAYLIST_SCOPES = [SCOPE_YOUTUBE, SCOPE_FORCE_SSL, SCOPE_YOUTUBE_PARTNER];
+
+  const BUDGET_NOTE =
+    `Each call finishes within about ${UPLOAD_BUDGET_MS / 1000} s, before an MCP client's usual 60 s timeout, and stops sending when the call is canceled. `;
+  const RESULT_NOTE =
+    "Every result says videoCreated: true, false, or \"unknown\" (the last bytes went out but Google's answer was not read; youtube_video_upload_continue resolves it). ";
+  const STRICT_NOTE = "Arguments other than those listed are refused before anything is sent. ";
+  const DRY_RUN_NOTE = "dry_run: true runs every check, then returns the requests that would be sent without sending any. ";
+
+  server.registerTool(
+    "youtube_video_upload",
+    {
+      description:
+        "Upload a local video file to the authorized channel (videos.insert, resumable upload). " +
+        BUDGET_NOTE +
+        `The file is sent in chunks (${DEFAULT_CHUNK_MIB} MiB by default); what does not fit in one call is left for youtube_video_upload_continue, which carries on from the byte Google holds. ` +
+        "Progress, including the upload's session address, is recorded in a state file beside the credentials (mode 0600) and is never returned. " +
+        RESULT_NOTE +
+        "A file that already has an upload in progress is refused (continue or abandon it instead), as is a file already uploaded unless upload_again is true. " +
+        "When the upload completes, the result reports what YouTube stored (videoId, privacyStatus, uploadStatus, publishAt) and says plainly if the stored privacy or publish time differs from what was asked. " +
+        `Rejects, before sending: a relative path; a missing, unreadable, empty or over-256-GiB file; a title that is empty, over 100 characters or contains < or >; a description over 5000 characters or with < or >; tags over ${MAX_TAGS_LENGTH} characters as YouTube counts them; a non-numeric categoryId; publishAt that is not an ISO 8601 date-time with timezone, is less than ${PUBLISH_AT_MIN_LEAD_MS / 60_000} minutes away, or is given without privacyStatus private. ` +
+        "privacyStatus and selfDeclaredMadeForKids are required (YouTube would otherwise default to public). videos.insert costs 1 unit of a separate upload quota (100 uploads a day by default). " +
+        STRICT_NOTE +
+        DRY_RUN_NOTE +
+        "Requires a write-capable OAuth scope (youtube, youtube.force-ssl, youtubepartner, or youtube.upload).",
+      inputSchema: strictArgs({
+        filePath: z.string().describe("Absolute path to the local video file"),
+        title: z.string().describe("Title, 1-100 characters, no < or >"),
+        description: z.string().optional().describe("Description, up to 5000 characters, no < or >"),
+        tags: z.array(z.string()).optional().describe(`Tags, one per item; ${MAX_TAGS_LENGTH} characters in total as YouTube counts them`),
+        categoryId: z.string().optional().describe('Numeric YouTube video category ID, e.g. "22"; YouTube picks a default if omitted'),
+        privacyStatus: z.enum(PRIVACY_STATUSES).describe("public, unlisted, or private (private when publishAt is set)"),
+        publishAt: z
+          .string()
+          .optional()
+          .describe("Scheduled public release, ISO 8601 with timezone; needs privacyStatus private; at least 10 minutes ahead"),
+        selfDeclaredMadeForKids: z.boolean().describe("Whether the channel declares the video made for kids"),
+        notifySubscribers: z.boolean().optional().describe("Notify subscribers of the new video (YouTube's default is true)"),
+        chunkSizeMiB: z
+          .number()
+          .optional()
+          .describe(`Chunk size in MiB, a whole number 1-${MAX_CHUNK_MIB} (default ${DEFAULT_CHUNK_MIB}); smaller suits a slow connection`),
+        upload_again: z.boolean().optional().describe("Create another video from a file this server already uploaded (default false)"),
+        dry_run: z.boolean().optional().describe("Check everything and show the requests without sending any (default false)"),
+      }),
+    },
+    async (args, extra) => {
+      const budget = new UploadBudget(clock);
+      try {
+        const { filePath, upload_again, dry_run, ...rest } = args;
+        const input = { filePath, ...rest };
+        const { publishAt } = validateVideoUpload(input, now().getTime());
+        const file = checkVideoFile(filePath);
+        assertScope(ctx.getScopes(), VIDEO_UPLOAD_SCOPES, "Uploading a video");
+        const { uploader } = getUploader();
+        uploader.checkCanStart(file, upload_again === true);
+
+        if (dry_run === true) {
+          const req = buildSessionStart(input, file, publishAt);
+          const chunkBytes = chunkBytesFor(input);
+          return safeResult({
+            dry_run: true,
+            nothing_sent: true,
+            file: { path: filePath, sizeBytes: file.sizeBytes, contentType: file.mimeType },
+            requests: [
+              {
+                step: "start a resumable upload session",
+                method: "POST",
+                url: req.url,
+                headers: { ...req.headers, Authorization: "Bearer <OAuth access token, not shown>" },
+                body: req.body,
+              },
+              {
+                step: `send the file in ${Math.ceil(file.sizeBytes / chunkBytes)} chunk(s) of up to ${chunkBytes} bytes, as many per call as fit in about ${UPLOAD_BUDGET_MS / 1000} s`,
+                method: "PUT",
+                url: "<session address returned by Google; kept in the upload state file, never shown>",
+                headers: { "Content-Type": file.mimeType, "Content-Range": `bytes <first>-<last>/${file.sizeBytes}` },
+              },
+            ],
+          });
+        }
+        return safeResult(await uploader.start(input, file, publishAt, upload_again === true, extra.signal, budget));
+      } catch (e) {
+        return safeError(e);
+      }
+    }
+  );
+
+  server.registerTool(
+    "youtube_video_upload_continue",
+    {
+      description:
+        "Carry on, or find out the outcome of, an upload that youtube_video_upload started for this file. " +
+        "It first asks Google how many bytes it holds, then sends the rest from there while the call's time allows. " +
+        "If the upload had in fact completed (for example the last response was lost), it reports the video without sending anything. " +
+        BUDGET_NOTE +
+        RESULT_NOTE +
+        "Refuses if the file changed since the upload began. Once a requested publishAt has passed it only reads the status and sends nothing more, since finishing would publish at once. " +
+        STRICT_NOTE +
+        "dry_run: true reports what this server has recorded for the file and sends nothing. " +
+        "Requires the same scopes as youtube_video_upload.",
+      inputSchema: strictArgs({
+        filePath: z.string().describe("Absolute path of the file given to youtube_video_upload"),
+        dry_run: z.boolean().optional().describe("Report the recorded state without sending anything (default false)"),
+      }),
+    },
+    async ({ filePath, dry_run }, extra) => {
+      const budget = new UploadBudget(clock);
+      try {
+        const file = checkVideoFile(filePath);
+        assertScope(ctx.getScopes(), VIDEO_UPLOAD_SCOPES, "Continuing a video upload");
+        const { uploader } = getUploader();
+        if (dry_run === true) {
+          const record = uploader.recordFor(file);
+          return safeResult({
+            dry_run: true,
+            nothing_sent: true,
+            recorded: VideoUploader.settledResult(record) ?? {
+              state: record.state,
+              videoCreated: record.finalBytesSent ? "unknown" : false,
+              bytesConfirmed: record.bytesConfirmed,
+              totalBytes: record.sizeBytes,
+              confirmedCountIsCurrent: record.offsetKnown,
+            },
+            would_send:
+              record.state === "in_progress"
+                ? [
+                    ...(record.offsetKnown ? [] : [{ step: "ask Google how many bytes it holds", method: "PUT", headers: { "Content-Range": `bytes */${record.sizeBytes}` } }]),
+                    { step: "send the remaining bytes in chunks", method: "PUT", chunkBytes: record.chunkBytes },
+                  ]
+                : [],
+          });
+        }
+        return safeResult(await uploader.continueUpload(file, extra.signal, budget));
+      } catch (e) {
+        return safeError(e);
+      }
+    }
+  );
+
+  server.registerTool(
+    "youtube_video_upload_abandon",
+    {
+      description:
+        "Drop an unfinished upload of this file so it is never sent to again, allowing a fresh youtube_video_upload. " +
+        "If the last bytes were ever sent, it first asks Google whether the upload completed; if it did, it reports the video and abandons nothing, and if Google cannot be reached it refuses. " +
+        "The session is left to expire at Google. " +
+        STRICT_NOTE +
+        "Requires the same scopes as youtube_video_upload.",
+      inputSchema: strictArgs({
+        filePath: z.string().describe("Absolute path of the file given to youtube_video_upload"),
+      }),
+    },
+    async ({ filePath }, extra) => {
+      const budget = new UploadBudget(clock);
+      try {
+        const file = checkVideoFile(filePath);
+        assertScope(ctx.getScopes(), VIDEO_UPLOAD_SCOPES, "Abandoning a video upload");
+        const { uploader } = getUploader();
+        return safeResult(await uploader.abandon(file, extra.signal, budget));
+      } catch (e) {
+        return safeError(e);
+      }
+    }
+  );
+
+  const LIST_TIMEOUT_MS = 10_000;
+  const INSERT_TIMEOUT_MS = 25_000;
+
+  // An insert whose answer never arrived may or may not have taken effect.
+  function insertOutcomeUnknown(what: string, e: NoResponseError): Error {
+    return new Error(
+      `The ${what} request was sent but ${e.message}, so it may or may not have taken effect. ` +
+        "Calling again is safe: the call checks for an existing one first and reports it instead of adding another."
+    );
+  }
+
+  server.registerTool(
+    "youtube_captions_upload",
+    {
+      description:
+        "Upload a local caption file as a captions track on a video (captions.insert). " +
+        "The file must be SubRip (.srt) or WebVTT with timed cues, valid UTF-8, at most 20 MiB; the format is read from the content. " +
+        `language is a BCP-47 tag (en, en-US); name is the track name shown to viewers, at most ${MAX_CAPTION_NAME_BYTES} bytes of UTF-8 (may be empty). ` +
+        "Before inserting, it lists the video's tracks and refuses if one with the same language and name already exists, so calling again after an unclear outcome never adds a duplicate. " +
+        "Costs 400 quota units for the insert plus 50 for the check. " +
+        BUDGET_NOTE +
+        STRICT_NOTE +
+        DRY_RUN_NOTE +
+        "Requires the youtube.force-ssl or youtubepartner OAuth scope.",
+      inputSchema: strictArgs({
+        videoId: z.string().describe("Target video ID"),
+        filePath: z.string().describe("Absolute path to a local .srt or .vtt file"),
+        language: z.string().describe('BCP-47 language tag, e.g. "en"'),
+        name: z.string().describe("Track name, at most 150 bytes of UTF-8; may be empty"),
+        isDraft: z.boolean().optional().describe("Upload as a draft, not shown to viewers (default false)"),
+        dry_run: z.boolean().optional().describe("Check everything and show the requests without sending any (default false)"),
+      }),
+    },
+    async ({ videoId, filePath, language, name, isDraft, dry_run }, extra) => {
+      const budget = new UploadBudget(clock);
+      try {
+        assertVideoId("videoId", videoId);
+        validateCaptionInput(language, name);
+        const file = loadCaptionFile(filePath);
+        assertScope(ctx.getScopes(), CAPTION_SCOPES, "Uploading captions");
+        const req = buildCaptionInsert(videoId, language, name, isDraft, file);
+        const listUrl = captionsListUrl(videoId);
+
+        if (dry_run === true) {
+          return safeResult({
+            dry_run: true,
+            nothing_sent: true,
+            requests: [
+              { step: "check for an existing track with this language and name", method: "GET", url: listUrl },
+              {
+                step: "insert the track",
+                method: "POST",
+                url: req.url,
+                contentType: "multipart/related",
+                metadata: req.metadata,
+                media: { format: file.format, sizeBytes: file.sizeBytes, contentType: "application/octet-stream" },
+              },
+            ],
+          });
+        }
+
+        const token = await tokenWithin(getToken, budget, secrets);
+        const auth = { Authorization: `Bearer ${token}` };
+        const listTimeout = budget.requestTimeout(LIST_TIMEOUT_MS);
+        if (listTimeout === undefined) throw new Error("This call's time ran out before the existing tracks were checked. Nothing was inserted.");
+        let listed;
+        try {
+          listed = await send(fetchFn, listUrl, { method: "GET", headers: auth }, listTimeout, extra.signal);
+        } catch (e) {
+          throw new Error(`Checking the video's existing tracks failed (${e instanceof Error ? e.message : e}). Nothing was inserted.`);
+        }
+        if (listed.status !== 200) throw await apiError(listed, "Listing the video's caption tracks (nothing was inserted)");
+        const items: any[] = (await readJson(listed))?.items ?? [];
+        const same = items.find(
+          (t) => t?.snippet?.language === language && (t?.snippet?.name ?? "") === name && t?.snippet?.trackKind !== "asr"
+        );
+        if (same) {
+          return safeResult({
+            inserted: false,
+            alreadyExists: true,
+            captionId: same.id,
+            videoId,
+            language,
+            name,
+            note: "A track with this language and name already exists on the video, so nothing was inserted. Change the name to add another, or delete the old track in YouTube Studio first.",
+          });
+        }
+
+        if (extra.signal.aborted) throw new Error("The call was canceled before the track was inserted. Nothing was inserted.");
+        const insertTimeout = budget.requestTimeout(INSERT_TIMEOUT_MS);
+        if (insertTimeout === undefined) throw new Error("This call's time ran out before the track was inserted. Nothing was inserted.");
+        let res;
+        try {
+          res = await send(
+            fetchFn,
+            req.url,
+            { method: "POST", headers: { ...auth, "Content-Type": req.contentType }, body: req.body },
+            insertTimeout,
+            extra.signal
+          );
+        } catch (e) {
+          if (e instanceof NoResponseError) throw insertOutcomeUnknown("captions.insert", e);
+          throw e;
+        }
+        if (res.status !== 200 && res.status !== 201) throw await apiError(res, "Inserting the caption track");
+        const body = await readJson(res);
+        return safeResult({
+          inserted: true,
+          captionId: body?.id,
+          videoId: body?.snippet?.videoId ?? videoId,
+          language: body?.snippet?.language,
+          name: body?.snippet?.name,
+          isDraft: body?.snippet?.isDraft,
+          trackKind: body?.snippet?.trackKind,
+          status: body?.snippet?.status,
+          format: file.format,
+          uploadedBytes: file.sizeBytes,
+        });
+      } catch (e) {
+        return safeError(e);
+      }
+    }
+  );
+
+  server.registerTool(
+    "youtube_playlist_add",
+    {
+      description:
+        "Add a video to a playlist (playlistItems.insert). " +
+        "Before inserting, it checks whether the video is already in the playlist and, if so, reports the existing item instead of adding a duplicate, so calling again after an unclear outcome is safe. " +
+        "position (0-based) applies only to playlists sorted manually; the result reports the position YouTube stored and says if it differs. " +
+        "Costs 50 quota units for the insert plus 1 for the check. " +
+        BUDGET_NOTE +
+        STRICT_NOTE +
+        DRY_RUN_NOTE +
+        "Requires a write-capable OAuth scope (youtube, youtube.force-ssl, or youtubepartner).",
+      inputSchema: strictArgs({
+        videoId: z.string().describe("Video ID to add"),
+        playlistId: z.string().describe("Target playlist ID"),
+        position: z.number().int().min(0).optional().describe("0-based position in a manually sorted playlist"),
+        dry_run: z.boolean().optional().describe("Check everything and show the requests without sending any (default false)"),
+      }),
+    },
+    async ({ videoId, playlistId, position, dry_run }, extra) => {
+      const budget = new UploadBudget(clock);
+      try {
+        assertVideoId("videoId", videoId);
+        assertPlaylistId(playlistId);
+        assertScope(ctx.getScopes(), PLAYLIST_SCOPES, "Adding to a playlist");
+        const listUrl = playlistItemsListUrl(playlistId, videoId);
+        const req = playlistItemInsert(playlistId, videoId, position);
+
+        if (dry_run === true) {
+          return safeResult({
+            dry_run: true,
+            nothing_sent: true,
+            requests: [
+              { step: "check whether the video is already in the playlist", method: "GET", url: listUrl },
+              { step: "insert the playlist item", method: "POST", url: req.url, body: req.body },
+            ],
+          });
+        }
+
+        const token = await tokenWithin(getToken, budget, secrets);
+        const auth = { Authorization: `Bearer ${token}` };
+        const listTimeout = budget.requestTimeout(LIST_TIMEOUT_MS);
+        if (listTimeout === undefined) throw new Error("This call's time ran out before the playlist was checked. Nothing was inserted.");
+        let listed;
+        try {
+          listed = await send(fetchFn, listUrl, { method: "GET", headers: auth }, listTimeout, extra.signal);
+        } catch (e) {
+          throw new Error(`Checking the playlist failed (${e instanceof Error ? e.message : e}). Nothing was inserted.`);
+        }
+        if (listed.status !== 200) throw await apiError(listed, "Checking the playlist (nothing was inserted)");
+        const existing = ((await readJson(listed))?.items ?? [])[0];
+        if (existing) {
+          return safeResult({
+            inserted: false,
+            alreadyInPlaylist: true,
+            playlistItemId: existing.id,
+            videoId,
+            playlistId,
+            position: existing.snippet?.position,
+            note: "The video is already in this playlist, so nothing was inserted.",
+          });
+        }
+
+        if (extra.signal.aborted) throw new Error("The call was canceled before the item was inserted. Nothing was inserted.");
+        const insertTimeout = budget.requestTimeout(INSERT_TIMEOUT_MS);
+        if (insertTimeout === undefined) throw new Error("This call's time ran out before the item was inserted. Nothing was inserted.");
+        let res;
+        try {
+          res = await send(
+            fetchFn,
+            req.url,
+            { method: "POST", headers: { ...auth, "Content-Type": "application/json; charset=UTF-8" }, body: JSON.stringify(req.body) },
+            insertTimeout,
+            extra.signal
+          );
+        } catch (e) {
+          if (e instanceof NoResponseError) throw insertOutcomeUnknown("playlistItems.insert", e);
+          throw e;
+        }
+        if (res.status !== 200 && res.status !== 201) throw await apiError(res, "Adding the video to the playlist");
+        const body = await readJson(res);
+        const storedPosition = body?.snippet?.position;
+        return safeResult({
+          inserted: true,
+          playlistItemId: body?.id,
+          videoId,
+          playlistId,
+          position: storedPosition,
+          ...(position !== undefined && storedPosition !== position
+            ? { positionDiffers: `YouTube stored position ${storedPosition}, not ${position} as requested (position applies only to manually sorted playlists).` }
+            : {}),
+        });
+      } catch (e) {
+        return safeError(e);
+      }
+    }
+  );
+
 
   return server;
 }

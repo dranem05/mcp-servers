@@ -8,7 +8,7 @@ import { join } from "node:path";
 
 program
   .name("youtube-mcp")
-  .description("YouTube MCP server (channel stats + Analytics API + comment, video and live broadcast writes)")
+  .description("YouTube MCP server (channel stats + Analytics API + comment, video, upload, caption, playlist and live broadcast writes)")
   .requiredOption("--slug <slug>", "Channel token slug (names the credentials file: youtube-<slug>-credentials.json)")
   .option(
     "--token-dir <dir>",
@@ -34,6 +34,9 @@ const getLoaded = (): LoadedCredentials => {
 const server = createServer({
   getAuth: () => getLoaded().client,
   getScopes: () => getLoaded().scopes,
+  // Beside the credentials file: it holds upload session addresses, which
+  // are secrets of the same kind (see upload-state.ts).
+  uploadStatePath: join(opts.tokenDir, `youtube-${opts.slug}-uploads.json`),
 });
 const transport = new StdioServerTransport();
 await server.connect(transport);
