@@ -1,7 +1,9 @@
 // Reels: input checks for the video, the time budget of a Reel call, and
 // the record file of Reel containers this server created.
-import { readFileSync, statSync } from "node:fs";
-import { extname, isAbsolute, join } from "node:path";
+import { randomBytes } from "node:crypto";
+import { closeSync, mkdirSync, openSync, readFileSync, rmSync, statSync, writeSync } from "node:fs";
+import { open } from "node:fs/promises";
+import { dirname, extname, isAbsolute, join } from "node:path";
 import { assertSlug, writeJsonAtomic } from "./credentials.js";
 import { MIN_REQUEST_MS, NOTHING_SENT, PUBLISH_BUDGET_MS } from "./publish.js";
 
@@ -19,6 +21,13 @@ export const RECORD_RETAIN_DAYS = 7;
 // Time an upload leaves at the end of its call, for one status read and
 // the result.
 export const UPLOAD_TAIL_MS = 3_000;
+// The longest an upload request can get in one call.
+export const UPLOAD_MAX_MS = PUBLISH_BUDGET_MS - UPLOAD_TAIL_MS;
+// The record file's lock: how long a call waits for another process to
+// release it, and the age past which a lock is taken to be left behind by a
+// process that died holding it (a holder keeps it for milliseconds).
+export const RECORD_LOCK_WAIT_MS = 2_000;
+export const RECORD_LOCK_STALE_MS = 10_000;
 
 export interface VideoFile {
   path: string;
@@ -54,6 +63,32 @@ export function validateVideoPath(path: string): VideoFile {
   return { path, size: st.size, mtimeMs: st.mtimeMs };
 }
 
+export interface VideoBytes {
+  bytes: Buffer<ArrayBuffer>;
+  size: number;
+  mtimeMs: number;
+}
+
+// Reads a whole video file without blocking the event loop; `signal`
+// aborts the read. The size and modification time come from the same open
+// file as the bytes.
+export async function readVideo(path: string, signal: AbortSignal): Promise<VideoBytes> {
+  const fh = await open(path, "r");
+  try {
+    const st = await fh.stat();
+    const bytes = (await fh.readFile({ signal })) as Buffer<ArrayBuffer>;
+    return { bytes, size: st.size, mtimeMs: st.mtimeMs };
+  } finally {
+    await fh.close();
+  }
+}
+
+// The upload speed a file needs to be sent in `ms`, in Mbit/s, rounded up
+// to one decimal.
+export function neededMbitPerS(size: number, ms: number): number {
+  return Math.ceil((size * 8) / (ms / 1000) / 1e5) / 10;
+}
+
 // Tracks one Reel call's time on a monotonic clock (milliseconds): the
 // call finishes within PUBLISH_BUDGET_MS of starting, like the publish
 // tools, so its result arrives before a client's 60 s timeout.
@@ -86,10 +121,22 @@ export interface ReelRecord {
   file_size?: number;
   file_mtime_ms?: number;
   upload?: UploadState;
+  // How many upload requests for this container got no reply in time.
+  upload_timeouts?: number;
   // Set before media_publish is sent, so a retry can never send a second
-  // one for this container.
-  publish?: { sent_at: string; outcome: "unknown" | "published"; media_id?: string };
+  // one for this container. "rejected" means Meta replied with an error, so
+  // nothing was published and the container may be published again.
+  publish?: {
+    sent_at: string;
+    outcome: "unknown" | "published" | "rejected";
+    media_id?: string;
+    error_code?: number;
+    error_subcode?: number;
+  };
 }
+
+// The fields a change to an existing record may set.
+export type ReelChange = Partial<Pick<ReelRecord, "upload" | "upload_timeouts" | "publish">>;
 
 export function reelRecordsPath(tokenDir: string, slug: string): string {
   assertSlug(slug);
@@ -111,7 +158,9 @@ function isRecord(r: any): r is ReelRecord {
 // credentials (mode 0600). It is what lets publishing refuse a container
 // that is not this account's or that was already sent for publishing, and
 // lets the status tool list containers whose create call's result never
-// reached the client. Read on every use; written atomically.
+// reached the client. Read on every use; written atomically. Several server
+// processes may share the file, so every read-modify-write holds a lock
+// file and merges its change into the records as they are at that moment.
 export class ReelRecords {
   constructor(
     readonly path: string,
@@ -140,12 +189,97 @@ export class ReelRecords {
     return this.all().find((r) => r.container_id === containerId);
   }
 
-  // Adds or replaces the record for its container, and drops records older
-  // than RECORD_RETAIN_DAYS.
-  put(record: ReelRecord): void {
+  // Records a newly created container.
+  async add(record: ReelRecord, waitMs = RECORD_LOCK_WAIT_MS): Promise<void> {
+    await this.locked(waitMs, () => {
+      const all = this.all();
+      if (all.some((r) => r.container_id === record.container_id)) throw new Error(`Container ${record.container_id} is already recorded.`);
+      this.write(all, record);
+    });
+  }
+
+  // The one way a record changes: `change` gets the record as it is on
+  // disk under the lock, and the fields it returns are merged into it, so a
+  // field another call or process wrote is never dropped. `change` may
+  // throw to refuse, which writes nothing; check-and-set steps such as
+  // marking a publish as sent are therefore atomic across processes.
+  async update(containerId: string, change: (current: ReelRecord) => ReelChange, waitMs = RECORD_LOCK_WAIT_MS): Promise<ReelRecord> {
+    return this.locked(waitMs, () => {
+      const all = this.all();
+      const current = all.find((r) => r.container_id === containerId);
+      if (!current) throw new Error(`Container ${containerId} has no record.`);
+      const next = { ...current, ...change(current) };
+      this.write(all, next);
+      return next;
+    });
+  }
+
+  // Writes `all` with `record` in place of its container's entry, dropping
+  // records older than RECORD_RETAIN_DAYS.
+  private write(all: ReelRecord[], record: ReelRecord): void {
     const cutoff = this.now().getTime() - RECORD_RETAIN_DAYS * 86_400_000;
-    const kept = this.all().filter((r) => r.container_id !== record.container_id && !(Date.parse(r.created_at) < cutoff));
+    const kept = all.filter((r) => r.container_id !== record.container_id && !(Date.parse(r.created_at) < cutoff));
     writeJsonAtomic(this.path, { reels: [...kept, record] });
+  }
+
+  // Runs `fn` holding `<file>.lock`, created exclusively (O_EXCL). Waits up
+  // to `waitMs` for another holder; a lock older than RECORD_LOCK_STALE_MS
+  // is removed as left behind by a dead process. `fn` is synchronous, so
+  // the lock is held only while the file is read and written.
+  private async locked<T>(waitMs: number, fn: () => T): Promise<T> {
+    const lock = `${this.path}.lock`;
+    const id = `${process.pid}-${randomBytes(8).toString("hex")}`;
+    const deadline = Date.now() + Math.max(0, waitMs);
+    mkdirSync(dirname(this.path), { recursive: true, mode: 0o700 });
+    for (;;) {
+      let fd: number;
+      try {
+        fd = openSync(lock, "wx", 0o600);
+      } catch (e) {
+        const code = (e as NodeJS.ErrnoException)?.code;
+        if (code !== "EEXIST") throw new Error(`Could not lock the Reel record file ${this.path} (${code ?? String(e)}).`);
+        if (this.removeIfStale(lock)) continue;
+        if (Date.now() >= deadline) {
+          throw new Error(`The Reel record file ${this.path} is locked by another process (${lock}) and was not released in time.`);
+        }
+        await new Promise((r) => setTimeout(r, 15));
+        continue;
+      }
+      try {
+        writeSync(fd, id);
+      } finally {
+        closeSync(fd);
+      }
+      try {
+        return fn();
+      } finally {
+        this.release(lock, id);
+      }
+    }
+  }
+
+  private release(lock: string, id: string): void {
+    try {
+      if (readFileSync(lock, "utf-8") === id) rmSync(lock, { force: true });
+    } catch {
+      // Already gone: a waiter judged it stale.
+    }
+  }
+
+  // Removes a lock older than RECORD_LOCK_STALE_MS, if it is still the same
+  // lock when removed. True when the caller should try again at once.
+  private removeIfStale(lock: string): boolean {
+    try {
+      const before = readFileSync(lock, "utf-8");
+      if (Date.now() - statSync(lock).mtimeMs <= RECORD_LOCK_STALE_MS) return false;
+      if (readFileSync(lock, "utf-8") !== before) return true;
+      rmSync(lock, { force: true });
+      return true;
+    } catch (e) {
+      // Released between the failed create and this check.
+      if ((e as NodeJS.ErrnoException)?.code === "ENOENT") return true;
+      throw e;
+    }
   }
 
   private unreadable(why: string): Error {

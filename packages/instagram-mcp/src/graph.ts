@@ -173,6 +173,14 @@ export class RequestCanceledError extends Error {
   }
 }
 
+// Thrown when a request gets no response within its own timeout.
+export class RequestTimedOutError extends Error {
+  constructor(host: string, timeoutMs: number) {
+    super(`Network error calling ${host}: no response within ${timeoutMs / 1000}s; the request was aborted.`);
+    this.name = "RequestTimedOutError";
+  }
+}
+
 // Sends one request and parses the JSON body. A network error, a non-2xx
 // status and a non-JSON body each throw, with the token redacted from the
 // message. `cancel`, when given, aborts the request too. Never retries.
@@ -197,7 +205,7 @@ async function send(
     if (cancel?.aborted && !timeout.aborted) throw new RequestCanceledError(host);
     const name = (e as any)?.name;
     if (name === "TimeoutError" || name === "AbortError") {
-      throw new Error(`Network error calling ${host}: no response within ${timeoutMs / 1000}s; the request was aborted.`);
+      throw new RequestTimedOutError(host, timeoutMs);
     }
     const msg = e instanceof Error ? `${e.message}${(e as any).cause ? ` (${String((e as any).cause)})` : ""}` : String(e);
     throw new Error(redact(`Network error calling ${host}: ${msg}`, [token]));

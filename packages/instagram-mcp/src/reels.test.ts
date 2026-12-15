@@ -1,6 +1,7 @@
 import { test, after } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import { readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -59,7 +60,15 @@ function videoFile(size = 4096, ext = ".mp4"): { path: string; bytes: Buffer } {
   return { path, bytes };
 }
 
-async function harness(route: Route, dir = tokenDir(), opts: { clock?: { now: number } } = {}) {
+type ReadVideo = (path: string, signal: AbortSignal) => Promise<{ bytes: Buffer; size: number; mtimeMs: number }>;
+
+// Reads a video the way the server does, for tests that wrap the read.
+const plainRead: ReadVideo = async (path, signal) => {
+  const st = statSync(path);
+  return { bytes: await readFile(path, { signal }), size: st.size, mtimeMs: st.mtimeMs };
+};
+
+async function harness(route: Route, dir = tokenDir(), opts: { clock?: { now: number }; readVideo?: ReadVideo } = {}) {
   const ff = fakeFetch(route);
   const clock = opts.clock ?? { now: 0 };
   const server = createServer({
@@ -72,6 +81,7 @@ async function harness(route: Route, dir = tokenDir(), opts: { clock?: { now: nu
     sleep: async (ms) => {
       clock.now += ms;
     },
+    ...(opts.readVideo ? { readVideo: opts.readVideo as any } : {}),
   });
   const [ct, st] = InMemoryTransport.createLinkedPair();
   await server.connect(st);
@@ -258,7 +268,7 @@ test("a file too slow to send within one call: the upload's timeout is cut to th
   assert.match(first.json.error, /no response within 42s/);
   assert.equal(first.json.container_id, CONTAINER_ID);
   assert.equal(first.json.upload, "incomplete");
-  assert.match(first.json.error, new RegExp(`Continue with instagram_reel_upload \\(container_id ${CONTAINER_ID}`));
+  assert.match(first.json.error, new RegExp(`continue with instagram_reel_upload \\(container_id ${CONTAINER_ID}`));
   assert.match(first.json.error, /not published; nothing is public/);
   assert.equal(records(h.dir)[0].upload, "incomplete");
 
@@ -573,10 +583,16 @@ test("instagram_publish_reel refuses a container Meta reports PUBLISHED, one fro
 });
 
 test("a publish with an unknown outcome is never sent again, by a retry or a later call", async () => {
+  // None of these is Meta's own refusal: a 5xx, a 4xx without Meta's error
+  // object (a proxy's page), a timeout and a network error.
   for (const publish of [
     { status: 500, body: { error: { message: `Service unavailable ${FAKE_TOKEN}`, code: 2 } } },
+    { status: 400, body: "<html>Bad request</html>" },
     () => {
       throw timeoutError();
+    },
+    () => {
+      throw new TypeError("fetch failed: socket hang up");
     },
   ] as Array<Reply | (() => Reply)>) {
     const h = await harness(reelRoute({ statuses: ["IN_PROGRESS", "FINISHED"], publish }));
@@ -858,17 +874,22 @@ test("rupload's debug_info error is readable and redacted, and a rejected upload
   }
 });
 
-test("an unreadable record file stops Reel writes before anything is sent", async () => {
+test("an unreadable record file stops Reel writes before anything is sent, and a dry run refuses the same way", async () => {
+  const { path } = videoFile();
   const h = await harness(reelRoute());
   writeFileSync(reelRecordsPath(h.dir, "test"), "{not json");
   for (const [tool, args] of [
     ["instagram_reel_create", { video_url: VIDEO_URL }],
+    ["instagram_reel_create", { video_path: path }],
+    ["instagram_reel_upload", { container_id: CONTAINER_ID, video_path: path }],
     ["instagram_publish_reel", { container_id: CONTAINER_ID }],
   ] as Array<[string, Record<string, unknown>]>) {
-    const r = await h.call(tool, args);
-    assert.equal(r.isError, true);
-    assert.match(r.json.error, /Could not read the Reel record file/);
-    assert.equal(r.calls.length, 0);
+    for (const dry_run of [false, true]) {
+      const r = await h.call(tool, { ...args, dry_run });
+      assert.equal(r.isError, true, `${tool} dry_run=${dry_run}`);
+      assert.match(r.json.error, /Could not read the Reel record file/);
+      assert.equal(r.calls.length, 0);
+    }
   }
   await h.close();
 });
@@ -883,6 +904,233 @@ test("validateVideoPath enforces Meta's 300 MB limit; CallBudget never exceeds t
   now = 40_500.5;
   assert.equal(b.requestTimeout(Number.POSITIVE_INFINITY), 4_499);
   assert.equal(b.requestTimeout(Number.POSITIVE_INFINITY, 3_000), undefined);
+});
+
+// An upload whose reply waits until released, to hold an upload in flight.
+function gatedUpload() {
+  let release!: () => void;
+  const gate = new Promise<void>((r) => (release = r));
+  let started!: () => void;
+  const uploadStarted = new Promise<void>((r) => (started = r));
+  const upload = async (): Promise<Reply> => {
+    started();
+    await gate;
+    return { body: { success: true } };
+  };
+  return { upload, uploadStarted, release };
+}
+
+test("an upload reply arriving after another server published the container keeps the publish record; a second publish is refused with no media_publish", async () => {
+  const { path } = videoFile(5000);
+  const g = gatedUpload();
+  const a = await harness(reelRoute({ statuses: ["FINISHED"], upload: g.upload }));
+  // A second server on the same record file, as another session runs one.
+  const b = await harness(reelRoute({ statuses: ["FINISHED"] }), a.dir);
+  const createP = a.client.callTool({ name: "instagram_reel_create", arguments: { video_path: path } });
+  await g.uploadStarted;
+  const p1 = await b.call("instagram_publish_reel", { container_id: CONTAINER_ID });
+  assert.equal(p1.isError, false, p1.text);
+  assert.equal(publishes(p1.calls).length, 1);
+  g.release();
+  await createP;
+  const [rec] = records(a.dir);
+  assert.equal(rec.upload, "complete");
+  assert.equal(rec.publish?.outcome, "published", "the upload's write kept the publish record");
+  for (const h of [a, b]) {
+    const p2 = await h.call("instagram_publish_reel", { container_id: CONTAINER_ID });
+    assert.equal(p2.isError, true);
+    assert.match(p2.json.error, /already published/);
+    assert.equal(publishes(p2.calls).length, 0);
+  }
+  await a.close();
+  await b.close();
+});
+
+test("instagram_publish_reel refuses a container whose upload is still running on this server", async () => {
+  const { path } = videoFile(5000);
+  const g = gatedUpload();
+  const h = await harness(reelRoute({ statuses: ["FINISHED"], upload: g.upload }));
+  const createP = h.client.callTool({ name: "instagram_reel_create", arguments: { video_path: path } });
+  await g.uploadStarted;
+  const p = await h.call("instagram_publish_reel", { container_id: CONTAINER_ID });
+  assert.equal(p.isError, true);
+  assert.match(p.json.error, new RegExp(`upload to container ${CONTAINER_ID} is still running on this server.*Nothing was published`));
+  assert.equal(p.calls.length, 0);
+  g.release();
+  await createP;
+  const after = await h.call("instagram_publish_reel", { container_id: CONTAINER_ID });
+  assert.equal(after.isError, false, after.text);
+  await h.close();
+});
+
+test("a media_publish that Meta refuses is recorded as rejected with Meta's code, and a later publish sends exactly one more request", async () => {
+  for (const [refusal, code] of [
+    [{ status: 400, body: { error: { message: "Media ID is not available", code: 9007, error_subcode: 2207027 } } }, 9007],
+    [{ status: 400, body: { error: { message: "Application request limit reached", code: 4 } } }, 4],
+    [{ status: 400, body: { error: { message: "Error validating access token", code: 190 } } }, 190],
+  ] as Array<[Reply, number]>) {
+    let sent = 0;
+    const h = await harness(reelRoute({ statuses: ["FINISHED"], publish: () => (sent++ === 0 ? refusal : { body: { id: MEDIA_ID } }) }));
+    await h.call("instagram_reel_create", { video_url: VIDEO_URL });
+    const p1 = await h.call("instagram_publish_reel", { container_id: CONTAINER_ID });
+    assert.equal(p1.isError, true);
+    assert.match(p1.json.error, new RegExp(`Meta refused the media_publish request for container ${CONTAINER_ID}, so nothing was published`));
+    assert.match(p1.json.error, new RegExp(`code ${code}`));
+    if (code === 190) assert.match(p1.json.error, /Then run: /);
+    assert.equal(publishes(p1.calls).length, 1);
+    const rec = records(h.dir)[0];
+    assert.equal(rec.publish.outcome, "rejected");
+    assert.equal(rec.publish.error_code, code);
+    const s = await h.call("instagram_reel_status", { container_id: CONTAINER_ID });
+    assert.match(s.json.meaning, /Ready to publish/);
+    const p2 = await h.call("instagram_publish_reel", { container_id: CONTAINER_ID });
+    assert.equal(p2.isError, false, p2.text);
+    assert.equal(publishes(p2.calls).length, 1);
+    assert.equal(records(h.dir)[0].publish.outcome, "published");
+    const p3 = await h.call("instagram_publish_reel", { container_id: CONTAINER_ID });
+    assert.match(p3.json.error, /already published/);
+    assert.equal(p3.calls.length, 0);
+    await h.close();
+  }
+});
+
+test("an upload that times out says how big the file is, how long it had, and when repeating cannot help", async () => {
+  const { path } = videoFile(6000);
+  const clock = { now: 0 };
+  const h = await harness(reelRoute({ statuses: ["IN_PROGRESS"], upload: () => { throw timeoutError(); } }), tokenDir(), { clock });
+  const dry = await h.call("instagram_reel_create", { video_path: path, dry_run: true });
+  assert.match(dry.json.upload_limit, /6000 bytes.*within one call.*at most about 42 s/);
+  assert.match(dry.json.upload_limit, /video_url/);
+
+  const first = await h.call("instagram_reel_create", { video_path: path });
+  assert.equal(first.isError, true);
+  assert.equal(first.json.file_size, 6000);
+  assert.equal(first.json.upload_time_s, 42);
+  assert.match(first.json.error, /no response within 42s/);
+  assert.match(first.json.error, /A repeat only helps if this link can send the whole file within one call/);
+  assert.match(first.json.error, /host the file and create the Reel with video_url/);
+  assert.equal(records(h.dir)[0].upload_timeouts, 1);
+
+  clock.now = 1_000_000;
+  const dryNext = await h.call("instagram_reel_upload", { container_id: CONTAINER_ID, video_path: path, dry_run: true });
+  assert.match(dryNext.json.upload_limit, /at most about 42 s/);
+  const second = await h.call("instagram_reel_upload", { container_id: CONTAINER_ID, video_path: path });
+  assert.equal(second.isError, true);
+  assert.match(second.json.error, /timed out 2 times: this file cannot be uploaded from a local path on this link/);
+  assert.match(second.json.error, /video_url/);
+  assert.doesNotMatch(second.json.error, /Continue with instagram_reel_upload/);
+  assert.equal(records(h.dir)[0].upload_timeouts, 2);
+  await h.close();
+});
+
+test("the video file is read without blocking: a cancel during the read is honored and nothing is uploaded", async () => {
+  const { path } = videoFile(5000);
+  const ac = new AbortController();
+  const h = await harness(reelRoute(), tokenDir(), {
+    readVideo: async (p, s) => {
+      ac.abort();
+      return plainRead(p, s);
+    },
+  });
+  const r = await h.direct("instagram_reel_create", { video_path: path }, ac.signal);
+  assert.equal(r.isError, true);
+  assert.match(r.json.error, /canceled while the video file was being read/);
+  assert.equal(r.json.container_id, CONTAINER_ID);
+  assert.equal(r.json.upload, "not started");
+  assert.equal(uploads(r.calls).length, 0);
+  await h.close();
+});
+
+test("the upload's timeout counts the time spent reading the file", async () => {
+  const { path } = videoFile(5000);
+  const clock = { now: 0 };
+  const h = await harness(reelRoute({ upload: () => { throw timeoutError(); } }), tokenDir(), {
+    clock,
+    readVideo: async (p, s) => {
+      clock.now += 20_000;
+      return plainRead(p, s);
+    },
+  });
+  const r = await h.call("instagram_reel_create", { video_path: path });
+  assert.match(r.json.error, /no response within 22s/);
+  assert.equal(r.json.upload_time_s, 22);
+  await h.close();
+});
+
+test("only one Reel upload runs at a time: a second is refused before anything is sent", async () => {
+  const { path } = videoFile(5000);
+  const other = videoFile(4000).path;
+  const g = gatedUpload();
+  const route = reelRoute({ statuses: ["IN_PROGRESS"], upload: g.upload });
+  const h = await harness((u, c) =>
+    c.method === "POST" && u.pathname === MEDIA_PATH && c.form?.has("video_url") ? { body: { id: "17900000000000102" } } : route(u, c)
+  );
+  const createP = h.client.callTool({ name: "instagram_reel_create", arguments: { video_path: path } });
+  await g.uploadStarted;
+  const second = await h.call("instagram_reel_create", { video_path: other });
+  assert.equal(second.isError, true);
+  assert.match(second.json.error, /Another Reel upload \(container \d+\) is still running on this server; only one runs at a time/);
+  assert.match(second.json.error, /Nothing was sent/);
+  assert.equal(second.calls.length, 0);
+  // A video_url sends no bytes from here, so it is not held up.
+  const byUrl = await h.call("instagram_reel_create", { video_url: VIDEO_URL });
+  assert.equal(byUrl.isError, false, byUrl.text);
+  g.release();
+  await createP;
+  await h.close();
+});
+
+test("instagram_reel_status keeps to the call's time and honors a cancel when it must look up the account", async () => {
+  const dir = join(root, `t${n++}`);
+  writeCreds(dir, undefined);
+  const clock = { now: 0 };
+  const route = reelRoute({ statuses: ["IN_PROGRESS"] });
+  const h = await harness(
+    (u, c) => {
+      if (u.pathname === `/${V}/me/assigned_instagram_accounts`) {
+        clock.now += 44_000;
+        return { body: { data: [{ id: FAKE_USER_ID, username: FAKE_USERNAME }] } };
+      }
+      return route(u, c);
+    },
+    dir,
+    { clock }
+  );
+  const late = await h.call("instagram_reel_status", { container_id: CONTAINER_ID });
+  assert.equal(late.isError, true);
+  assert.match(late.json.error, /time ran out/);
+  assert.equal(late.calls.filter((c) => c.url.pathname === CONTAINER_PATH).length, 0);
+
+  const ac = new AbortController();
+  ac.abort();
+  for (const args of [{ container_id: CONTAINER_ID }, {}]) {
+    clock.now = 0;
+    const r = await h.direct("instagram_reel_status", args, ac.signal);
+    assert.equal(r.isError, true);
+    assert.match(r.json.error, /canceled before anything was sent/);
+    assert.equal(r.calls.length, 0);
+  }
+  await h.close();
+});
+
+test("text from Meta is redacted before it is cut, so a token across the cut leaves no fragment", async () => {
+  const fragment = FAKE_TOKEN.slice(0, 10);
+  const { path } = videoFile(3000);
+  const up = await harness(reelRoute({ upload: { body: { success: false, note: "x".repeat(160) + FAKE_TOKEN } } }));
+  const r1 = await up.call("instagram_reel_create", { video_path: path });
+  assert.equal(r1.isError, true);
+  assert.match(r1.text, /did not confirm the upload/);
+  assert.ok(!r1.text.includes(fragment), r1.text);
+  await up.close();
+
+  const route = reelRoute();
+  const st = await harness((u, c) =>
+    c.method === "GET" && u.pathname === CONTAINER_PATH ? { body: { status_code: "Q".repeat(60) + FAKE_TOKEN, status: "s".repeat(290) + FAKE_TOKEN } } : route(u, c)
+  );
+  const r2 = await st.call("instagram_reel_status", { container_id: CONTAINER_ID });
+  assert.equal(r2.isError, false, r2.text);
+  assert.ok(!r2.text.includes(fragment), r2.text);
+  await st.close();
 });
 
 test("every request went to graph.facebook.com or rupload.facebook.com with redirects refused and a timeout; the token went only to those two hosts; no output held it", () => {
