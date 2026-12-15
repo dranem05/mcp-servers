@@ -339,7 +339,8 @@ minutes) and every call here ends within about 45 seconds:
 
 Try `dry_run: true` on any of them first: it runs every input check and
 the record checks, and returns the requests that would be sent, without
-sending any (no account lookup either; a missing `user_id` is noted).
+sending any (no account lookup either; a missing `user_id` is noted). For
+a local file it also states the upload limit below for that file's size.
 
 ### Sending a local file
 
@@ -353,19 +354,31 @@ documented form), `offset`, `file_size`, and the file's bytes from
 host, port, path or query, and is redacted in errors.
 
 `video_path` must be an absolute path to a non-empty `.mp4` or `.mov`
-file of at most 300 MB. The upload request gets all of the call's
-remaining time except 3 seconds. Typical short Reels (10 to 30 MB) fit in
-one call. If the upload does not finish (a slow link, a network error, a
-cancel, or Meta not confirming it), the result is an error that names the
-container and says `upload: incomplete`; nothing is public. Continue with
-`instagram_reel_upload` (same `container_id` and `video_path`). It first
-reads the container's status: `FINISHED` means the video arrived, and
-`PUBLISHED`, `ERROR` and `EXPIRED` are reported; otherwise it sends the
-file again. Meta documents `offset` as the first byte being sent, but not,
-for Instagram containers, how to read how much of an interrupted upload it
-kept, so the default (0) resends the whole file. A file too large to send
-within one call over the available link cannot be uploaded this way:
-host it and pass `video_url` instead.
+file of at most 300 MB.
+
+**Limit: a local file must be sent within one call, at most about 42
+seconds** (the call's 45 seconds less 3 kept for the result), less the
+time already spent in that call. A file the link cannot send in that time
+cannot be uploaded from a local path, however often it is tried: host it
+and pass `video_url` instead. A 25 MB file needs about 5 Mbit/s of upload.
+
+If the upload does not finish (a network error, a cancel, a timeout, or
+Meta not confirming it), the result is an error that names the container
+and says `upload: incomplete`; nothing is public. After a timeout it gives
+the file size and the time the upload had, and says a repeat helps only on
+a link fast enough for the file; after a second timeout for the same
+container it says the file cannot be uploaded from a local path on this
+link. Otherwise continue with `instagram_reel_upload` (same `container_id`
+and `video_path`). It first reads the container's status: `FINISHED`
+means the video arrived, and `PUBLISHED`, `ERROR` and `EXPIRED` are
+reported; otherwise it sends the file again. Meta documents `offset` as
+the first byte being sent, but not, for Instagram containers, how to read
+how much of an interrupted upload it kept, so the default (0) resends the
+whole file.
+
+The file is read without blocking the server, and a cancel stops the
+read. One Reel upload runs at a time per server, since an upload holds the
+whole file in memory; a second is refused until the first ends.
 
 ### Records, and what a retry can do
 
@@ -373,6 +386,11 @@ Every container is recorded in
 `~/.config/instagram-mcp/instagram-<slug>-reels.json` (mode 0600, kept 7
 days) before anything more is sent for it: account id, when, from a file
 or URL, whether the upload finished, and whether a publish was sent.
+Several server processes (one per session) may share the file: every
+change holds a lock file (`.lock` next to it, created exclusively) and is
+merged into the records as they are at that moment, so no process drops
+another's record or field. A lock older than 10 seconds is taken to be
+left by a process that died, and removed.
 
 - **After a timeout or cancel** the client may never see a result.
   `instagram_reel_status` with no `container_id` lists the recorded
@@ -382,13 +400,19 @@ or URL, whether the upload finished, and whether a publish was sent.
   after 24 hours.
 - **Publishing refuses**, saying which: a container with no record here,
   one created on another account, one already published, one whose
-  publish request was sent with an unknown outcome, and one whose status
-  is not `FINISHED`. The record is written before `media_publish` is
-  sent, so no retry or later call sends a second one for that container.
+  publish request was sent with an unknown outcome, one whose upload is
+  still running on this server, and one whose status is not `FINISHED`.
+  The check and the "sent" mark are one locked step before `media_publish`
+  is sent, so no retry, later call or other process sends a second one for
+  that container. When Meta answers `media_publish` with its own error
+  (an HTTP 4xx with Meta's error object and code, such as 9007 not ready,
+  a rate limit or 190 expired token), nothing was published: the record
+  says `rejected` with Meta's code, and the container can be published
+  again. A 5xx, any other reply, a timeout or a network error leaves the
+  outcome unknown, and the container stays blocked.
   An unreadable record file stops creating and publishing until it is
   fixed or removed.
-- **One upload per container, one publish and one comment at a time** per
-  server.
+- **One upload, one publish and one comment at a time** per server.
 
 ### Comments
 
@@ -478,7 +502,9 @@ follows, `NON_FOLLOWER` is unfollows).
   header for a Unified login token; whether a resend from offset 0 after
   an interrupted upload is accepted; Meta's reply shapes for the upload
   and for an upload error; the `status` field's text; that comment
-  `owner` is returned; and the comment length limit.
+  `owner` is returned; the comment length limit; and that a 4xx reply
+  with Meta's error object to `media_publish` always means nothing was
+  published.
 
 ## Development
 
@@ -494,9 +520,12 @@ resolution, the expiry checks, atomic 0600 writes, the publishing flow
 canceling before and after `media_publish`, failed and unreadable
 publish responses, input limits and their boundaries, unknown arguments
 through a real MCP client, caption encoding, dry runs), Reels (upload in
-one call, timeouts cut to the call's time, a network error or cancel
-mid-upload and continuing, every container status, refusing unfinished,
-foreign and already-published containers, host pinning), comments, and
+one call, timeouts cut to the call's time including the file read, a
+cancel during the read or the upload, timeout messages, one upload at a
+time, a network error mid-upload and continuing, every container status,
+refusing unfinished, foreign and already-published containers, a refused
+publish that may be retried, the record file shared by two real
+processes, host pinning), comments, and
 that the token never appears in any tool output, error or
 `save-token` output. One test collects every request made by every tool
 in the suite and checks that each went to `https://graph.facebook.com`,
