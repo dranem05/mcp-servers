@@ -3,7 +3,8 @@
 MCP server for YouTube channels: analytics (channel stats, raw
 [YouTube Analytics API](https://developers.google.com/youtube/analytics)
 queries, weekly Mon–Sun rollups) plus a small set of write tools for
-comments, video metadata, thumbnails, and live broadcasts.
+comments, video uploads, captions, playlists, video metadata, thumbnails,
+and live broadcasts.
 
 ## Tools
 
@@ -19,6 +20,11 @@ comments, video metadata, thumbnails, and live broadcasts.
 | `youtube_video_get` | Read a video's current metadata (title, description length, categoryId, privacyStatus, publishAt, made-for-kids flags, recordingDate, live-stream times and active chat ID). Read-only; use it to verify any write. |
 | `youtube_video_update_metadata` | Change any of title, privacyStatus, categoryId, selfDeclaredMadeForKids, recordingDate without disturbing anything else. Write tool. |
 | `youtube_video_set_thumbnail` | Upload a local JPEG or PNG (up to 2 MiB) as a video's custom thumbnail. Write tool. |
+| `youtube_video_upload` | Upload a local video file (resumable, in chunks), with title, description, tags, category, privacy, scheduled `publishAt`, made-for-kids and subscriber notification. Reports what YouTube stored. Write tool. |
+| `youtube_video_upload_continue` | Carry on, or learn the outcome of, an upload a previous call started for the same file. Write tool. |
+| `youtube_video_upload_abandon` | Drop an unfinished upload so the file can be started fresh. Write tool. |
+| `youtube_captions_upload` | Upload a local SubRip (.srt) or WebVTT caption file as a track on a video. Write tool. |
+| `youtube_playlist_add` | Add a video to a playlist, at an optional position. Write tool. |
 | `youtube_broadcast_update` | Set a live broadcast's latency preference (normal, low, ultraLow) before it starts. Write tool. |
 | `youtube_chat_moderator_add` | Make a channel a live-chat moderator via a broadcast's chat. Write tool. |
 | `youtube_chat_moderator_remove` | Remove a live-chat moderator by the moderator ID that `youtube_chat_moderator_add` returned. Write tool. |
@@ -42,6 +48,11 @@ itself, rejecting a write to a resource the channel does not own.
 | `youtube_video_update_description` | `videos.update` | `snippet` | `youtube`, `youtube.force-ssl`, `youtubepartner` |
 | `youtube_video_update_metadata` | `videos.update` | only the parts holding a passed field: `snippet`, `status`, `recordingDetails` | `youtube`, `youtube.force-ssl`, `youtubepartner` |
 | `youtube_video_set_thumbnail` | `thumbnails.set` (media upload) | n/a | `youtube`, `youtube.force-ssl`, `youtubepartner`, `youtube.upload` |
+| `youtube_video_upload` | `videos.insert` (resumable upload) | `snippet`, `status` | `youtube`, `youtube.force-ssl`, `youtubepartner`, `youtube.upload` |
+| `youtube_video_upload_continue` | the same upload session (status query, then chunks) | n/a | `youtube`, `youtube.force-ssl`, `youtubepartner`, `youtube.upload` |
+| `youtube_video_upload_abandon` | the same upload session (status query only, and only if the last bytes were ever sent) | n/a | `youtube`, `youtube.force-ssl`, `youtubepartner`, `youtube.upload` |
+| `youtube_captions_upload` | `captions.list`, then `captions.insert` (multipart upload) | `snippet` | `youtube.force-ssl`, `youtubepartner` |
+| `youtube_playlist_add` | `playlistItems.list`, then `playlistItems.insert` | `snippet` | `youtube`, `youtube.force-ssl`, `youtubepartner` |
 | `youtube_broadcast_update` | `liveBroadcasts.update` | `contentDetails` | `youtube`, `youtube.force-ssl` |
 | `youtube_chat_moderator_add` | `liveChatModerators.insert` | `snippet` | `youtube`, `youtube.force-ssl` |
 | `youtube_chat_moderator_remove` | `liveChatModerators.delete` | n/a (delete takes a moderator ID) | `youtube`, `youtube.force-ssl` |
@@ -102,6 +113,90 @@ itself, rejecting a write to a resource the channel does not own.
   The file is read once, and those checked bytes are what gets uploaded.
   The channel must be allowed to use custom thumbnails; otherwise the API
   returns 403.
+- **Uploads are spread over as many calls as they need.** MCP clients
+  commonly give up on a request after 60 s, and a video often takes longer
+  than that to send, so each upload call works within a 45 s budget and
+  honors cancel. `youtube_video_upload` starts a resumable session and sends
+  the file in chunks (4 MiB by default; `chunkSizeMiB` 1-64 for a slow or
+  fast link) while the budget lasts. If the file is not all sent, the
+  result says `state: "in_progress"` with the bytes Google has confirmed,
+  and `youtube_video_upload_continue` with the same `filePath` carries on:
+  it first asks Google how many bytes it holds (so a chunk cut off by a
+  timeout, a dropped connection or a cancel is resumed from the right
+  byte), then sends the rest. Up to 3 consecutive failures (no response, or
+  HTTP 500/502/503/504) are retried within a call from Google's reported
+  position; after that the call stops and the next one resumes.
+- **Every upload result says whether a video exists.** `videoCreated` is
+  `true`, `false`, or `"unknown"`. It is `"unknown"` only when a request
+  carrying the file's last byte went out and its answer was not read (a
+  timeout, a cancel, the client giving up); `youtube_video_upload_continue`
+  then asks Google, which answers a finished upload with the created video,
+  and reports it without sending anything again. The record is kept on disk,
+  so this works even if the call's result never reached the client or the
+  server restarted. If the session has expired by then (Google answers
+  404), the result stays `"unknown"`, and you should check the channel's
+  uploads.
+- **No silent second upload.** `youtube_video_upload` refuses a file that
+  has an upload in progress (continue or abandon it), and a file it already
+  uploaded unless `upload_again: true`. Files are matched by real path
+  (symlinks resolved); a copy of the file at another path is not
+  recognized. `youtube_video_upload_continue` refuses if the file's size or
+  modification time changed since the upload began. One upload call runs
+  at a time per server.
+- **The upload session address is a secret, kept on disk only.** Anyone
+  holding a resumable session's address can write to that upload, so it is
+  never returned in a result or error; results and errors also have the
+  access token, any bearer credential and any `upload_id` value redacted.
+  It is stored in `<token-dir>/youtube-<slug>-uploads.json` (mode 0600,
+  directory created 0700), beside the credentials file, whose refresh token
+  already grants more than the session address does, and is deleted from
+  the record once the upload completes, fails, expires or is abandoned. A
+  state file that cannot be parsed is left untouched, and the upload tools
+  refuse to run until it is dealt with.
+- **The result reports what YouTube stored, not what was asked.** On
+  completion it returns `videoId`, `privacyStatus`, `uploadStatus` and
+  `publishAt` from Google's response, and, when the stored privacy or
+  publish time differs from the request (for example uploads from an API
+  project that has not passed YouTube's API audit can be locked to private),
+  a `storedDiffersFromRequested` list saying so.
+- **`youtube_video_upload` checks before sending.** The path must be
+  absolute; the file must exist, be a readable regular file, non-empty and
+  at most 256 GiB. Title 1-100 characters, description up to 5000, neither
+  with `<` or `>`; tags up to 500 characters as YouTube counts them
+  (separators count, a tag with a space counts 2 more), no commas in a tag;
+  numeric `categoryId`. `privacyStatus` and `selfDeclaredMadeForKids` are
+  required, since YouTube would otherwise default a new upload to public.
+  `publishAt` must be an ISO 8601 date-time with a timezone, at least 10
+  minutes ahead, with `privacyStatus: "private"`; it is sent in UTC. Once a
+  requested `publishAt` has passed, `youtube_video_upload_continue` sends no
+  more bytes, since finishing would publish the video at once. The video's
+  content type comes from its extension (`application/octet-stream` when
+  unknown). Uploads count against YouTube's separate upload quota (100 a
+  day by default).
+- **`youtube_video_upload_abandon` never discards a video that exists.**
+  If no request carrying the last byte was ever sent, the upload cannot
+  have completed and is dropped without a request. Otherwise it asks Google
+  first, and if the upload completed it reports the video instead. The
+  session itself is left to expire at Google.
+- **`youtube_captions_upload` and `youtube_playlist_add` check for an
+  existing entry first.** The caption tool lists the video's tracks
+  (50 quota units) and reports an existing non-automatic track with the
+  same language and name instead of inserting (400 units); the playlist
+  tool lists the playlist for the video (1 unit) and reports the existing
+  item instead of inserting (50 units). So when an insert's answer is lost,
+  calling again is safe. Caption files must be SubRip or WebVTT with timed
+  cues (the API no longer syncs untimed transcripts), valid UTF-8 and at
+  most 20 MiB, detected by content; the track name is at most 150 bytes of
+  UTF-8. A playlist `position` applies only to manually sorted playlists;
+  the result says when the stored position differs.
+- **`dry_run: true`** on `youtube_video_upload`, `youtube_captions_upload`
+  and `youtube_playlist_add` runs every check the real call runs (file,
+  lengths, publish time, scopes, the upload record) and returns the
+  requests that would be sent, without sending any or fetching a token.
+  On `youtube_video_upload_continue` it reports the recorded state.
+- **Unknown arguments are refused.** The upload, caption and playlist tools
+  refuse any argument they do not define, so a misspelled one is never
+  dropped while the write goes ahead.
 - **`youtube_broadcast_update` re-sends the rest of `contentDetails`.** The
   update requires the monitor-stream settings on every call and turns
   closed captions off if they are omitted, so the tool reads the broadcast
@@ -158,8 +253,9 @@ https://www.googleapis.com/auth/yt-analytics.readonly
 
 Add this scope too if you want the **write tools** (the comment tools,
 `youtube_video_update_description`, `youtube_video_update_metadata`,
-`youtube_video_set_thumbnail`, `youtube_broadcast_update`,
-`youtube_chat_moderator_add`, and `youtube_chat_moderator_remove`) to work:
+`youtube_video_set_thumbnail`, the upload, caption and playlist tools,
+`youtube_broadcast_update`, `youtube_chat_moderator_add`, and
+`youtube_chat_moderator_remove`) to work:
 
 ```
 https://www.googleapis.com/auth/youtube.force-ssl
