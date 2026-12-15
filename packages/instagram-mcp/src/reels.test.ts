@@ -1,8 +1,9 @@
-import { test, after } from "node:test";
+import { test, after, mock } from "node:test";
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import fs, { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { execFile } from "node:child_process";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -1433,6 +1434,77 @@ test("records expire per container after 7 days, removing all of that container'
   st.markPublished("11");
   assert.equal(st.get("1"), undefined);
   assert.deepEqual(readdirSync(dir).sort(), ["11.json", "11.published"]);
+});
+
+test("a write that fails while a publish is being recorded leaves no marker and sends nothing; a later publish of the container is allowed", async () => {
+  const h = await harness(reelRoute());
+  await h.call("instagram_reel_create", { video_url: VIDEO_URL });
+  const dir = reelRecordDir(h.dir, "test");
+  const w = mock.method(fs, "writeSync", () => {
+    throw Object.assign(new Error("no space left on device"), { code: "ENOSPC" });
+  });
+  syncBuiltinESMExports();
+  let failed;
+  try {
+    failed = await h.call("instagram_publish_reel", { container_id: CONTAINER_ID });
+  } finally {
+    w.mock.restore();
+    syncBuiltinESMExports();
+  }
+  assert.ok(w.mock.callCount() > 0, "the failing write was reached");
+  assert.equal(failed.isError, true);
+  assert.match(failed.json.error, /so it was not sent/);
+  assert.equal(publishes(failed.calls).length, 0);
+  assert.deepEqual(readdirSync(dir), [`${CONTAINER_ID}.json`]);
+  assert.equal(outcome(h.dir), undefined);
+  const p = await h.call("instagram_publish_reel", { container_id: CONTAINER_ID });
+  assert.equal(p.isError, false, p.text);
+  assert.equal(publishes(p.calls).length, 1);
+  await h.close();
+});
+
+test("a publish marker whose time cannot be read is settled from its file's time: older than the settle time and FINISHED reopens publishing, younger stays blocked", async () => {
+  for (const contents of ["", "{not json", JSON.stringify({ sent_at: "unknown" })]) {
+    for (const old of [true, false]) {
+      const label = `${JSON.stringify(contents)} old=${old}`;
+      const h = await harness(reelRoute({ statuses: ["FINISHED"] }));
+      await h.call("instagram_reel_create", { video_url: VIDEO_URL });
+      const marker = join(reelRecordDir(h.dir, "test"), `${CONTAINER_ID}.publish-1`);
+      writeFileSync(marker, contents, { mode: 0o600 });
+      const at = new Date(NOW.getTime() - (old ? PUBLISH_SETTLE_MS + 1000 : 60_000));
+      utimesSync(marker, at, at);
+      const st = await h.call("instagram_reel_status", { container_id: CONTAINER_ID });
+      const p = await h.call("instagram_publish_reel", { container_id: CONTAINER_ID });
+      if (old) {
+        assert.match(st.json.publish_outcome, /published nothing/, label);
+        assert.equal(p.isError, false, `${label}: ${p.text}`);
+        assert.equal(publishes(p.calls).length, 1, label);
+      } else {
+        assert.match(st.json.publish_outcome, /Check again once/, label);
+        assert.match(st.json.publish_outcome, new RegExp(at.toISOString().replace(/[.]/g, "[.]")), label);
+        assert.equal(p.isError, true, label);
+        assert.equal(p.calls.length, 0, label);
+      }
+      await h.close();
+    }
+  }
+});
+
+test("a record file that cannot be read expires by its file's time, removing that container's markers and leftover temp files", () => {
+  const dir = reelRecordDir(join(root, `t${n++}`), "test");
+  const st = new ReelRecords(dir, () => NOW);
+  st.add({ container_id: "11", account_id: "1", created_at: NOW.toISOString(), source: "url" });
+  for (const [id, age] of [["1", 8 * DAY], ["2", 6 * DAY]] as const) {
+    for (const name of [`${id}.publish-1`, `${id}.json.tmp-0a1b2c3d4e5f`]) writeFileSync(join(dir, name), "");
+    const rec = join(dir, `${id}.json`);
+    writeFileSync(rec, "{not json");
+    const at = new Date(NOW.getTime() - age);
+    utimesSync(rec, at, at);
+  }
+  const { reels, unreadable } = st.all();
+  assert.deepEqual(reels.map((r) => r.container_id), ["11"]);
+  assert.deepEqual(unreadable, ["2.json"]);
+  assert.deepEqual(readdirSync(dir).sort(), ["11.json", "2.json", "2.json.tmp-0a1b2c3d4e5f", "2.publish-1"]);
 });
 
 test("every request went to graph.facebook.com or rupload.facebook.com with redirects refused and a timeout; the token went only to those two hosts; no output held it", () => {

@@ -397,11 +397,16 @@ anything more is sent for it, one set of files per container, each mode
 | `<id>.publish-<n>.closed` | Attempt `n` is known to have published nothing, and why. |
 | `<id>.published` | The container was published (with the media id when known). |
 
-Every marker is created exclusively and never changed. The container id
+Every marker is created exclusively and never changed. A new record or
+marker is written whole to a temp file and then hard-linked into place, so
+it never exists with partial or empty contents; a temp file left by a
+crash is removed with its container's files. The container id
 must be a plain number, so it cannot name a file outside the directory.
 There is no shared file and no lock: server processes (one per session)
 working on different containers never touch the same file. A container's
-files are removed 7 days after it was created.
+files are removed 7 days after it was created, or, when its record file
+cannot be read, 7 days after that file was last written. A publish marker
+whose time cannot be read counts as sent when its file was last written.
 
 - **After a timeout or cancel** the client may never see a result.
   `instagram_reel_status` with no `container_id` lists the recorded

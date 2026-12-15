@@ -1,6 +1,7 @@
 // Reels: input checks for the video, the time budget of a Reel call, and
 // the records of Reel containers this server created.
-import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, rmSync, statSync, writeSync } from "node:fs";
+import { randomBytes } from "node:crypto";
+import { closeSync, existsSync, fsyncSync, linkSync, mkdirSync, openSync, readdirSync, readFileSync, rmSync, statSync, writeSync } from "node:fs";
 import { open } from "node:fs/promises";
 import { extname, isAbsolute, join } from "node:path";
 import { assertSlug, writeJsonAtomic } from "./credentials.js";
@@ -261,9 +262,12 @@ function isRecord(r: any, id: string): r is ReelRecord {
 // containers never touch the same file. A new publish attempt is the
 // exclusive create of the next attempt's marker, so across any number of
 // processes at most one request is ever sent per attempt, and an attempt is
-// made only after the one before it is closed. Files are mode 0600;
+// made only after the one before it is closed. A record or marker is
+// written whole to `<name>.tmp-<random>` first and then hard-linked into
+// place, so it never exists with partial contents. Files are mode 0600;
 // everything of a container is removed RECORD_RETAIN_DAYS after it was
-// created.
+// created (after its record file was last written, when the record cannot
+// be read).
 export class ReelRecords {
   constructor(
     readonly dir: string,
@@ -296,9 +300,20 @@ export class ReelRecords {
   // The container's record and markers, or undefined when it has no record
   // (or its record has expired, which removes its files).
   get(id: string): ReelView | undefined {
-    const rec = this.readRecord(id);
+    const oldest = this.now().getTime() - RECORD_RETAIN_DAYS * 86_400_000;
+    let rec: ReelRecord | undefined;
+    try {
+      rec = this.readRecord(id);
+    } catch (e) {
+      // A damaged record still expires, by the time it was last written.
+      if ((this.mtimeOf(this.file(id, ".json")) ?? Infinity) < oldest) {
+        this.forget(id);
+        return undefined;
+      }
+      throw e;
+    }
     if (!rec) return undefined;
-    if (Date.parse(rec.created_at) < this.now().getTime() - RECORD_RETAIN_DAYS * 86_400_000) {
+    if (Date.parse(rec.created_at) < oldest) {
       this.forget(id);
       return undefined;
     }
@@ -382,7 +397,11 @@ export class ReelRecords {
     if (n > 0) {
       const sent = this.readJson(this.file(id, `.publish-${n}`));
       const closed = this.readJson(this.file(id, `.publish-${n}.closed`));
-      out.attempt = { n, sent_at: String(sent?.sent_at ?? "unknown"), ...(closed ? { closed: closed as Closure } : {}) };
+      // A marker whose time cannot be read is taken as sent when its file
+      // was written, so the attempt can still be settled.
+      const path = this.file(id, `.publish-${n}`);
+      const sentAt = typeof sent?.sent_at === "string" && !Number.isNaN(Date.parse(sent.sent_at)) ? sent.sent_at : this.mtimeIso(path);
+      out.attempt = { n, sent_at: sentAt, ...(closed ? { closed: closed as Closure } : {}) };
     }
     return out;
   }
@@ -406,8 +425,8 @@ export class ReelRecords {
     return parsed;
   }
 
-  // A marker's contents, or undefined when it does not exist. A marker
-  // still being written reads as empty, which still counts as existing.
+  // A marker's contents, or undefined when it does not exist. A damaged
+  // marker reads as empty, which still counts as existing.
   private readJson(path: string): any {
     let raw: string;
     try {
@@ -424,23 +443,48 @@ export class ReelRecords {
   }
 
   // Creates `path` exclusively with `data`. False when it already exists.
+  // The contents are written and synced to a temp file first; the link
+  // fails if `path` exists, which keeps the create exclusive across
+  // processes. On any failure no file is left at `path` or at the temp.
   private create(path: string, data: unknown): boolean {
-    let fd: number;
+    const tmp = `${path}.tmp-${randomBytes(6).toString("hex")}`;
     try {
-      fd = openSync(path, "wx", 0o600);
-    } catch (e) {
-      if ((e as NodeJS.ErrnoException)?.code === "EEXIST") return false;
-      throw e;
-    }
-    try {
-      writeSync(fd, JSON.stringify(data) + "\n");
+      const fd = openSync(tmp, "wx", 0o600);
+      try {
+        const buf = Buffer.from(JSON.stringify(data) + "\n");
+        for (let off = 0; off < buf.length; ) off += writeSync(fd, buf, off);
+        fsyncSync(fd);
+      } finally {
+        closeSync(fd);
+      }
+      try {
+        linkSync(tmp, path);
+      } catch (e) {
+        if ((e as NodeJS.ErrnoException)?.code === "EEXIST") return false;
+        throw e;
+      }
+      return true;
     } finally {
-      closeSync(fd);
+      rmSync(tmp, { force: true });
     }
-    return true;
   }
 
-  // Removes every file of an expired container.
+  // A file's modification time in ms, or undefined when it cannot be read.
+  private mtimeOf(path: string): number | undefined {
+    try {
+      return statSync(path).mtimeMs;
+    } catch {
+      return undefined;
+    }
+  }
+
+  private mtimeIso(path: string): string {
+    const ms = this.mtimeOf(path);
+    return ms === undefined ? "unknown" : new Date(ms).toISOString();
+  }
+
+  // Removes every file of an expired container, temp files left by a
+  // crash included.
   private forget(id: string): void {
     assertContainerId(id);
     for (const name of readdirSync(this.dir)) {
