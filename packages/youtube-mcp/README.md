@@ -141,31 +141,57 @@ itself, rejecting a write to a resource the channel does not own.
   so this works even if the call's result never reached the client or the
   server restarted. If the session has expired by then (Google answers
   404), the result stays `"unknown"`, and you should check the channel's
-  uploads.
-- **No silent second upload.** `youtube_video_upload` refuses a file that
-  has an upload in progress (continue or abandon it), and a file it already
-  uploaded unless `upload_again: true`. Files are matched by real path
-  (symlinks resolved) and by content (size plus a hash of the first and
-  last MiB), so a moved or copied file counts as the same; the refusal
-  names the recorded upload. `youtube_video_upload_continue` and
-  `youtube_video_upload_abandon` find the upload by path or content even if
-  the file has since moved, changed or gone, and when the last bytes were
-  already sent they ask Google for the outcome regardless; otherwise
-  continue refuses a file whose size, modification time or content changed
-  since the upload began. One upload call runs at a time per server, and
-  server processes sharing a state file (one per client session) lock it
-  for every update and mark an upload as claimed while a call runs it, so a
-  second process is refused rather than sending into the same session.
+  uploads. If Google confirms the upload (HTTP 200/201) but its answer
+  cannot be read or has no video id, the result is
+  `state: "completed_id_unknown"`, `videoCreated: true`, with an `error`
+  saying so: the session is kept, and `youtube_video_upload_continue` asks
+  Google for the video again and reports its id; if the session has
+  expired by then, find the video in the channel's uploads. Such an upload
+  counts as uploaded and is never retried by itself.
+- **No silent second upload; uploads are identified by content.** A file's
+  content fingerprint is its size plus a SHA-256 of its first and last MiB.
+  Uploads are recorded and found by that fingerprint only; the path is
+  shown in messages but never used to find an upload. `youtube_video_upload`
+  refuses content that has an upload in progress (continue or abandon it),
+  and content already uploaded unless `upload_again: true`, wherever the
+  file now is and whatever it is called; new content at a path used before
+  uploads normally. `youtube_video_upload_continue` and
+  `youtube_video_upload_abandon` fingerprint the file now at `filePath` and
+  act on the upload of that content, so a moved file is found, but a file
+  that is gone, or whose first or last MiB changed, is not: they return an
+  error rather than guess. Continue also refuses a file whose modification
+  time changed since the upload began, unless its last bytes were already
+  sent (then it only asks Google for the outcome). Fingerprinting reads
+  the file asynchronously within the call's 45 s budget and stops on
+  cancel.
+- **One record file per upload, no shared state file and no lock.**
+  Records live in `<token-dir>/youtube-<slug>-uploads/`, one JSON file per
+  upload named `<size>-<sha256>.<n>.json` from the fingerprint. A record is
+  created exclusively (written in full, then hard-linked into place, which
+  fails if the name exists), so when several server processes (one per
+  client session) start the same content at once, exactly one starts an
+  upload and the others are refused. Only the process that owns a record
+  rewrites it, by writing a temporary file and renaming it over the
+  record, so processes uploading different content never touch each
+  other's files. A record names its owner (pid plus a random per-process
+  id). Another process that is still running is refused when it tries to
+  continue or abandon that upload; once the owner has exited (checked by
+  pid, not by time), the next caller takes the upload over, again by an
+  exclusive create. A pid reused by an unrelated process keeps the upload
+  refused until that process exits too. When content is uploaded again
+  (after a failed or abandoned upload, or with `upload_again`), the new
+  upload gets the next number `n`; earlier records, including those of
+  earlier videos, are kept. Records are not pruned.
 - **The upload session address is a secret, kept on disk only.** Anyone
   holding a resumable session's address can write to that upload, so it is
   never returned in a result or error; results and errors also have the
   access token, any bearer credential and any `upload_id` value redacted.
-  It is stored in `<token-dir>/youtube-<slug>-uploads.json` (mode 0600,
-  directory created 0700), beside the credentials file, whose refresh token
-  already grants more than the session address does, and is deleted from
-  the record once the upload completes, fails, expires or is abandoned. A
-  state file that cannot be parsed is left untouched, and the upload tools
-  refuse to run until it is dealt with.
+  It is stored only in the upload's record file (mode 0600, in a directory
+  of mode 0700) beside the credentials file, whose refresh token already
+  grants more than the session address does, and is deleted from the
+  record once the upload completes, fails, expires or is abandoned. A
+  record that cannot be parsed is left untouched, and uploads of its
+  content are refused until it is dealt with; other content is unaffected.
 - **The result reports what YouTube stored, not what was asked.** On
   completion it returns `videoId`, `privacyStatus`, `uploadStatus` and
   `publishAt` from Google's response, and, when the stored privacy or
@@ -181,9 +207,12 @@ itself, rejecting a write to a resource the channel does not own.
   required, since YouTube would otherwise default a new upload to public.
   `publishAt` must be an ISO 8601 date-time with a timezone, at least 10
   minutes ahead, with `privacyStatus: "private"`; it is sent in UTC. No
-  chunk is sent that could still be in flight at the requested `publishAt`
-  (checked before each chunk against that chunk's timeout), since an upload
-  finishing after it publishes the video at once. The video's
+  chunk is sent that could still be in flight at the requested `publishAt`,
+  since an upload finishing after it publishes the video at once: the check
+  uses the wall clock and the chunk's timeout (cut to what is left of the
+  call's budget, which counts every moment since the call began, including
+  fingerprinting and reading the chunk), and runs immediately before each
+  chunk is sent. The video's
   content type comes from its extension (`application/octet-stream` when
   unknown). Uploads count against YouTube's separate upload quota (100 a
   day by default).
@@ -209,7 +238,7 @@ itself, rejecting a write to a resource the channel does not own.
   lengths, publish time, scopes, the upload record) and returns the
   requests that would be sent, without sending any or fetching a token.
   On `youtube_video_upload_continue` it runs the same checks (file
-  changed, `publishAt`, another process running the upload) and reports
+  changed, `publishAt`, another live process owning the upload) and reports
   the recorded state and what the real call would do, including when it
   would only ask Google for the upload's status.
 - **Unknown arguments are refused.** The upload, caption and playlist tools

@@ -1,7 +1,11 @@
-import { test } from "node:test";
+import { test, after, mock } from "node:test";
 import assert from "node:assert/strict";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import {
   FINISH_RESERVE_MS,
+  inspectVideoFile,
   MIN_CHUNK_MS,
   parseZonedDateTime,
   receivedFromRange,
@@ -61,4 +65,49 @@ test("stored-versus-requested comparison names each difference and ignores forma
 test("redaction removes known secrets, bearer credentials and upload ids", () => {
   const out = redact("a SECRET-VALUE-1 b Bearer abc.def-123 c ?upload_id=xyz&x=1 d upload_id%3Dqrs", ["SECRET-VALUE-1"]);
   assert.equal(out, "a [redacted] b Bearer [redacted] c ?upload_id=[redacted]&x=1 d upload_id%3D[redacted]");
+});
+
+const dir = mkdtempSync(join(tmpdir(), "youtube-mcp-video-"));
+after(() => rmSync(dir, { recursive: true, force: true }));
+
+// A read that never finishes, like a cloud-stored file that cannot be
+// fetched; `started` resolves once the read has begun.
+function hangingRead(): { read: () => Promise<Buffer>; started: Promise<void> } {
+  let begun!: () => void;
+  const started = new Promise<void>((r) => (begun = r));
+  return {
+    read: () => {
+      begun();
+      return new Promise<Buffer>(() => {});
+    },
+    started,
+  };
+}
+
+test("property 5: fingerprinting a file whose read never finishes ends with the call's budget", { timeout: 10_000 }, async () => {
+  const file = join(dir, "stuck.mp4");
+  writeFileSync(file, Buffer.alloc(1024));
+  mock.timers.enable({ apis: ["setTimeout"] });
+  try {
+    const budget = new UploadBudget(() => 0);
+    const hang = hangingRead();
+    const pending = inspectVideoFile(file, budget, new AbortController().signal, hang.read);
+    const outcome = assert.rejects(pending, /time ran out while reading the video file.*Nothing was sent/);
+    await hang.started;
+    mock.timers.tick(UPLOAD_BUDGET_MS - FINISH_RESERVE_MS);
+    await outcome;
+  } finally {
+    mock.timers.reset();
+  }
+});
+
+test("property 5: fingerprinting stops on cancel", { timeout: 10_000 }, async () => {
+  const file = join(dir, "stuck-cancel.mp4");
+  writeFileSync(file, Buffer.alloc(1024));
+  const ac = new AbortController();
+  const hang = hangingRead();
+  const pending = inspectVideoFile(file, new UploadBudget(() => 0), ac.signal, hang.read);
+  await hang.started;
+  ac.abort();
+  await assert.rejects(pending, /canceled while reading the video file/);
 });

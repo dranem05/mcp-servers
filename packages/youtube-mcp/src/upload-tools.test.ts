@@ -1,6 +1,6 @@
 import { test, after } from "node:test";
 import assert from "node:assert/strict";
-import { copyFileSync, existsSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, truncateSync, utimesSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, truncateSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { randomBytes } from "node:crypto";
@@ -8,6 +8,8 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { createServer } from "./server.js";
 import type { FetchLike, HttpInit, HttpResponseLike } from "./http.js";
+import { fileFingerprint, type ReadAt } from "./video-upload.js";
+import { recordKey } from "./upload-state.js";
 import type { YouTubeAuth } from "./auth.js";
 
 // Drives the upload tools end to end through an MCP client against a fake
@@ -80,6 +82,10 @@ class FakeGoogle {
   chunkErrorBody: string | undefined;
   // How many of the next video-completed answers have an unreadable body.
   unreadableVideoBodies = 0;
+  // How many of the next video-completed answers have a body that is not JSON.
+  nonJsonVideoBodies = 0;
+  // The id the next completed video gets.
+  videoId = VIDEO_ID;
   // When set, caption and playlist inserts answer with an unreadable body.
   unreadableInsertBody = false;
   // Called with the count of chunk PUTs received so far.
@@ -92,10 +98,17 @@ class FakeGoogle {
 
   clock = () => this.now;
 
+  // Starts over as if for a new upload session.
+  reset(): void {
+    this.received = Buffer.alloc(0);
+    this.complete = false;
+    this.total = 0;
+  }
+
   private videoBody(): string {
     return JSON.stringify({
       kind: "youtube#video",
-      id: VIDEO_ID,
+      id: this.videoId,
       snippet: { title: this.metadata.snippet.title },
       status: this.storeStatus(this.metadata.status),
     });
@@ -105,6 +118,10 @@ class FakeGoogle {
     if (this.unreadableVideoBodies > 0) {
       this.unreadableVideoBodies--;
       return unreadable(201);
+    }
+    if (this.nonJsonVideoBodies > 0) {
+      this.nonJsonVideoBodies--;
+      return response(201, {}, "<html>upstream proxy page</html>");
     }
     return response(201, {}, this.videoBody());
   }
@@ -200,21 +217,22 @@ class FakeGoogle {
 interface Harness {
   client: Client;
   google: FakeGoogle;
-  statePath: string;
+  uploadDir: string;
   tokenRequests: () => number;
 }
 
 interface HarnessOptions {
-  // Another server's state file, to run a second server process on it.
-  statePath?: string;
+  // Another server's record directory, to run a second server on it.
+  uploadDir?: string;
   // When set, the wall clock is wall.t plus the fake monotonic clock, so it
   // moves as chunks take time.
   wall?: { t: number };
+  readAt?: ReadAt;
 }
 
 let stateCounter = 0;
 async function harness(scopes: string[] = [UPLOAD, FORCE_SSL], google = new FakeGoogle(), opts: HarnessOptions = {}): Promise<Harness> {
-  const statePath = opts.statePath ?? join(dir, `state-${++stateCounter}`, "uploads.json");
+  const uploadDir = opts.uploadDir ?? join(dir, `state-${++stateCounter}`, "uploads");
   const wall = opts.wall;
   let tokenRequests = 0;
   const server = createServer({
@@ -226,8 +244,9 @@ async function harness(scopes: string[] = [UPLOAD, FORCE_SSL], google = new Fake
         },
       }) as unknown as YouTubeAuth,
     getScopes: () => scopes,
-    uploadStatePath: statePath,
+    uploadDir,
     fetch: google.fetch,
+    ...(opts.readAt ? { readAt: opts.readAt } : {}),
     clock: google.clock,
     sleep: async () => {},
     now: () => (wall ? new Date(wall.t + google.now) : new Date("2030-01-01T00:00:00Z")),
@@ -236,7 +255,28 @@ async function harness(scopes: string[] = [UPLOAD, FORCE_SSL], google = new Fake
   await server.connect(serverTransport);
   const client = new Client({ name: "test-client", version: "0.0.0" });
   await client.connect(clientTransport);
-  return { client, google, statePath, tokenRequests: () => tokenRequests };
+  return { client, google, uploadDir, tokenRequests: () => tokenRequests };
+}
+
+// Waits until the server has finished a call the client gave up on (it
+// still writes its record after the cancel).
+async function serverIdle(h: Harness, filePath: string): Promise<void> {
+  for (let i = 0; i < 500; i++) {
+    const out = await call(h, "youtube_video_upload_continue", { filePath, dry_run: true });
+    if (!/still running on this server/.test(out?.error ?? "")) return;
+    await new Promise((r) => setTimeout(r, 2));
+  }
+  throw new Error("the server stayed busy");
+}
+
+// Every record file in the harness's directory, by name.
+function recordFiles(h: Harness): Record<string, string> {
+  if (!existsSync(h.uploadDir)) return {};
+  return Object.fromEntries(readdirSync(h.uploadDir).map((n) => [n, readFileSync(join(h.uploadDir, n), "utf8")]));
+}
+
+function allRecordsText(h: Harness): string {
+  return Object.values(recordFiles(h)).join("\n");
 }
 
 // Calls a tool and returns its parsed JSON result (or the raw text when it is
@@ -276,7 +316,7 @@ test("an upload that fits in one call completes and reports what YouTube stored"
   assert.ok(h.google.received.equals(readFileSync(file)), "Google got the file's exact bytes");
   assert.deepEqual(h.google.metadata.snippet.tags, ["one", "two words"]);
   // The session URI is dropped from the record once the upload completes.
-  assert.ok(!readFileSync(h.statePath, "utf8").includes("FAKE-SESSION-SECRET"));
+  assert.ok(!allRecordsText(h).includes("FAKE-SESSION-SECRET"));
 });
 
 test("an upload longer than one call's budget returns progress, and later calls finish it from where Google is", async () => {
@@ -291,10 +331,14 @@ test("an upload longer than one call's budget returns progress, and later calls 
   assert.equal(first.totalBytes, 3 * MiB);
   assert.match(first.next, /youtube_video_upload_continue/);
 
-  // While it is in progress the state file holds the session (mode 0600), and
-  // a second start of the same file is refused without any request.
-  assert.ok(readFileSync(h.statePath, "utf8").includes("FAKE-SESSION-SECRET"));
-  assert.equal(statSync(h.statePath).mode & 0o777, 0o600);
+  // While it is in progress its record holds the session (file 0600 in a
+  // 0700 directory), and a second start of the same file is refused without
+  // any request.
+  const names = Object.keys(recordFiles(h));
+  assert.equal(names.length, 1);
+  assert.ok(allRecordsText(h).includes("FAKE-SESSION-SECRET"));
+  assert.equal(statSync(join(h.uploadDir, names[0])).mode & 0o777, 0o600);
+  assert.equal(statSync(h.uploadDir).mode & 0o777, 0o700);
   const before = h.google.requests.length;
   const again = await call(h, "youtube_video_upload", { ...BASE, filePath: file, upload_again: true });
   assert.match(again.error, /already in progress/);
@@ -358,7 +402,7 @@ test("a cancel mid-chunk stops sending, and continue finds and finishes the same
   await assert.rejects(pending);
   await h.google.aborted;
   // Let the server's handler finish after its request was aborted.
-  for (let i = 0; i < 20; i++) await new Promise((r) => setImmediate(r));
+  await serverIdle(h, file);
   const requestsAfterCancel = h.google.requests.length;
   for (let i = 0; i < 20; i++) await new Promise((r) => setImmediate(r));
   assert.equal(h.google.requests.length, requestsAfterCancel, "nothing more is sent after a cancel");
@@ -379,7 +423,7 @@ test("when the client gives up while the last chunk completes, the video is repo
   ac.abort();
   await assert.rejects(pending);
   await h.google.aborted;
-  for (let i = 0; i < 20; i++) await new Promise((r) => setImmediate(r));
+  await serverIdle(h, file);
 
   // The record says the video may exist, and a fresh upload is refused.
   const recorded = await call(h, "youtube_video_upload_continue", { filePath: file, dry_run: true });
@@ -433,7 +477,7 @@ test("dry_run makes no network call and no token request, and shows exactly what
   assert.equal(out.nothing_sent, true);
   assert.equal(h.google.requests.length, 0);
   assert.equal(h.tokenRequests(), 0);
-  assert.ok(!existsSync(h.statePath), "a dry run records nothing");
+  assert.ok(!existsSync(h.uploadDir), "a dry run records nothing");
   const start = out.requests[0];
   assert.equal(start.method, "POST");
   assert.match(start.url, /uploadType=resumable/);
@@ -553,7 +597,7 @@ test("abandon drops an upload without asking Google when its last bytes were nev
   assert.equal(out.state, "abandoned");
   assert.equal(out.videoCreated, false);
   assert.equal(h.google.requests.length, n);
-  assert.ok(!readFileSync(h.statePath, "utf8").includes("FAKE-SESSION-SECRET"));
+  assert.ok(!allRecordsText(h).includes("FAKE-SESSION-SECRET"));
 });
 
 test("abandon after the last bytes were sent asks Google first and refuses if the video exists", async () => {
@@ -566,7 +610,7 @@ test("abandon after the last bytes were sent asks Google first and refuses if th
   ac.abort();
   await assert.rejects(pending);
   await h.google.aborted;
-  for (let i = 0; i < 20; i++) await new Promise((r) => setImmediate(r));
+  await serverIdle(h, file);
   const out = await call(h, "youtube_video_upload_abandon", { filePath: file });
   assert.equal(out.state, "completed");
   assert.equal(out.videoId, VIDEO_ID);
@@ -644,15 +688,18 @@ test("an error from Google that echoes a secret is redacted in the result", asyn
   assert.match(out.error, /\[redacted\]/);
 });
 
-test("a state file that cannot be parsed is left alone and the upload is refused", async () => {
+test("a record that cannot be parsed is left alone and an upload of its content is refused", async () => {
   const h = await harness();
-  const { mkdirSync } = await import("node:fs");
-  mkdirSync(join(h.statePath, ".."), { recursive: true });
-  writeFileSync(h.statePath, "{not json");
-  const out = await call(h, "youtube_video_upload", { ...BASE, filePath: videoFile(MiB) });
+  const file = videoFile(MiB);
+  const recordPath = join(h.uploadDir, `${recordKey(await fileFingerprint(file, MiB))}.1.json`);
+  mkdirSync(h.uploadDir, { recursive: true });
+  writeFileSync(recordPath, "{not json");
+  const out = await call(h, "youtube_video_upload", { ...BASE, filePath: file });
   assert.match(out.error, /could not be read as JSON/);
-  assert.equal(readFileSync(h.statePath, "utf8"), "{not json");
+  assert.equal(readFileSync(recordPath, "utf8"), "{not json");
   assert.equal(h.google.requests.length, 0);
+  // Other content is unaffected by it.
+  assert.equal((await call(h, "youtube_video_upload", { ...BASE, filePath: videoFile(MiB) })).state, "completed");
 });
 
 // Sends a 2 MiB file whose last chunk completes at Google while the client
@@ -666,7 +713,7 @@ async function leaveOutcomeUnknown(h: Harness): Promise<string> {
   ac.abort();
   await assert.rejects(pending);
   await h.google.aborted;
-  for (let i = 0; i < 20; i++) await new Promise((r) => setImmediate(r));
+  await serverIdle(h, file);
   return file;
 }
 
@@ -692,9 +739,11 @@ test("a file moved after its outcome went unknown is matched by content: a new u
   const out = await call(h, "youtube_video_upload_continue", { filePath: moved });
   assert.equal(out.state, "completed");
   assert.equal(out.videoId, VIDEO_ID);
-  // The path the upload began from still finds the record, file or not.
+  // The path the upload began from no longer holds the file, and a path
+  // alone never finds a record.
   const byOldPath = await call(h, "youtube_video_upload_continue", { filePath: file });
-  assert.equal(byOldPath.videoId, VIDEO_ID);
+  assert.match(byOldPath.error, /not found/);
+  assert.equal(byOldPath.videoId, undefined);
   assert.equal(h.google.sessionsStarted, 1);
   assert.equal(chunkPuts(h).length, 2);
 });
@@ -735,11 +784,18 @@ test("a copy of an uploaded file at another path is refused unless upload_again 
   const dup = await call(h, "youtube_video_upload", { ...BASE, filePath: copy });
   assert.match(dup.error, /already uploaded as video FAKEVIDEO01/);
   assert.equal(h.google.sessionsStarted, 1);
-  h.google.received = Buffer.alloc(0);
-  h.google.complete = false;
+  h.google.reset();
+  h.google.videoId = "FAKEVIDEO02";
   const again = await call(h, "youtube_video_upload", { ...BASE, filePath: copy, upload_again: true });
   assert.equal(again.state, "completed");
   assert.equal(h.google.sessionsStarted, 2);
+  // The earlier video's record is kept beside the new one, and the content
+  // now resolves to the newer video.
+  const states = Object.values(recordFiles(h)).map((t) => JSON.parse(t).video?.videoId);
+  assert.deepEqual(states.sort(), ["FAKEVIDEO01", "FAKEVIDEO02"]);
+  assert.equal((await call(h, "youtube_video_upload_continue", { filePath: file })).videoId, "FAKEVIDEO02");
+  // A third upload still needs upload_again, though the latest record is the second.
+  assert.match((await call(h, "youtube_video_upload", { ...BASE, filePath: file })).error, /already uploaded as video FAKEVIDEO02/);
 });
 
 test("no chunk is sent that could still be in flight at publishAt: the call stops before the final chunk and says why", async () => {
@@ -766,11 +822,11 @@ test("no chunk is sent that could still be in flight at publishAt: the call stop
   assert.equal(h.google.complete, false);
 });
 
-test("a second server process cannot continue an upload another process is running", async () => {
+test("a second server in the same process cannot run an upload another is running, and carries it on afterwards", async () => {
   const google = new FakeGoogle();
   google.chunkFaults = [undefined, "hang"];
   const a = await harness(undefined, google);
-  const b = await harness(undefined, google, { statePath: a.statePath });
+  const b = await harness(undefined, google, { uploadDir: a.uploadDir });
   const file = videoFile(3 * MiB);
   const ac = new AbortController();
   const pending = call(a, "youtube_video_upload", { ...BASE, filePath: file }, ac.signal);
@@ -778,15 +834,15 @@ test("a second server process cannot continue an upload another process is runni
   const n = google.requests.length;
 
   const cont = await call(b, "youtube_video_upload_continue", { filePath: file });
-  assert.match(cont.error, /another server process/);
+  assert.match(cont.error, /Another call in this server process/);
   const abandon = await call(b, "youtube_video_upload_abandon", { filePath: file });
-  assert.match(abandon.error, /another server process/);
+  assert.match(abandon.error, /Another call in this server process/);
   assert.equal(google.requests.length, n, "the second process sent nothing");
 
   ac.abort();
   await assert.rejects(pending);
   await google.aborted;
-  for (let i = 0; i < 20; i++) await new Promise((r) => setImmediate(r));
+  await serverIdle(a, file);
   const done = await call(b, "youtube_video_upload_continue", { filePath: file });
   assert.equal(done.state, "completed");
   assert.equal(google.sessionsStarted, 1);
@@ -808,12 +864,14 @@ test("continue's dry run refuses a changed file exactly as the real call does", 
   assert.equal(h.google.requests.length, n);
 });
 
-test("a completed upload whose answer cannot be read is reported as created, and continue reads the video", async () => {
+test("a completed upload whose answer cannot be read is reported as created with its id unknown, and continue reads the video", async () => {
   const h = await harness();
   h.google.unreadableVideoBodies = 1;
   const file = videoFile(MiB);
   const out = await call(h, "youtube_video_upload", { ...BASE, filePath: file });
+  assert.equal(out.state, "completed_id_unknown");
   assert.equal(out.videoCreated, true);
+  assert.match(out.error, /id could not be read/);
   assert.match(out.next, /youtube_video_upload_continue/);
   const dup = await call(h, "youtube_video_upload", { ...BASE, filePath: file });
   assert.ok(dup.error, "a second upload is refused");
@@ -847,4 +905,188 @@ test("a caption or playlist insert whose answer cannot be read says it was accep
     assert.match(out.note, /could not be read/);
     assert.match(out.note, /safe/);
   }
+});
+
+// Writes `bytes` of fresh random content to `path`, replacing what is there.
+function overwrite(path: string, bytes: number): void {
+  writeFileSync(path, randomBytes(bytes));
+}
+
+test("property 2: continue never reports a video for content other than the file now at the path", async () => {
+  const h = await harness();
+  const path = videoFile(MiB);
+  assert.equal((await call(h, "youtube_video_upload", { ...BASE, filePath: path })).videoId, VIDEO_ID);
+
+  // Different content, started elsewhere and left in progress, is then moved
+  // onto the path the first video came from.
+  h.google.reset();
+  h.google.videoId = "FAKEVIDEO02";
+  h.google.msPerChunk = 30_000;
+  const other = videoFile(2 * MiB);
+  assert.equal((await call(h, "youtube_video_upload", { ...BASE, filePath: other })).state, "in_progress");
+  renameSync(other, path);
+  h.google.msPerChunk = 0;
+  const n = h.google.requests.length;
+  const out = await call(h, "youtube_video_upload_continue", { filePath: path });
+  assert.equal(out.state, "completed");
+  assert.equal(out.videoId, "FAKEVIDEO02", "the upload of the content now at the path, not the earlier video");
+  assert.ok(h.google.requests.length > n, "it went to Google to finish the upload");
+  assert.ok(h.google.received.equals(readFileSync(path)));
+
+  // Content with no upload at all, at the same path: no video is reported.
+  overwrite(path, MiB);
+  const none = await call(h, "youtube_video_upload_continue", { filePath: path });
+  assert.match(none.error, /No upload of this file's content is recorded/);
+  assert.equal(none.videoId, undefined);
+  const dry = await call(h, "youtube_video_upload_continue", { filePath: path, dry_run: true });
+  assert.match(dry.error, /No upload of this file's content is recorded/);
+  const abandon = await call(h, "youtube_video_upload_abandon", { filePath: path });
+  assert.match(abandon.error, /No upload of this file's content is recorded/);
+});
+
+test("property 3: new content at a path used before uploads normally", async () => {
+  const h = await harness();
+  const path = videoFile(MiB);
+  assert.equal((await call(h, "youtube_video_upload", { ...BASE, filePath: path })).videoId, VIDEO_ID);
+  overwrite(path, MiB);
+  h.google.reset();
+  h.google.videoId = "FAKEVIDEO02";
+  const out = await call(h, "youtube_video_upload", { ...BASE, filePath: path });
+  assert.equal(out.state, "completed");
+  assert.equal(out.videoId, "FAKEVIDEO02");
+  assert.equal(h.google.sessionsStarted, 2);
+  assert.ok(h.google.received.equals(readFileSync(path)));
+});
+
+test("property 5: time spent fingerprinting the file counts against the call's budget", async () => {
+  const google = new FakeGoogle();
+  const slowRead: ReadAt = async (path, position, length) => {
+    google.now += 22_000; // a file fetched from cloud storage on first read
+    const buf = Buffer.alloc(length);
+    const fh = await import("node:fs/promises").then((m) => m.open(path, "r"));
+    try {
+      await fh.read(buf, 0, length, position);
+    } finally {
+      await fh.close();
+    }
+    return buf;
+  };
+  const h = await harness(undefined, google, { readAt: slowRead });
+  const out = await call(h, "youtube_video_upload", { ...BASE, filePath: videoFile(2 * MiB) });
+  assert.match(out.error, /time ran out/);
+  assert.equal(google.requests.length, 0, "no request starts once the budget is spent");
+  assert.equal(h.tokenRequests(), 0);
+  assert.deepEqual(recordFiles(h), {}, "nothing is recorded");
+});
+
+test("property 5: a chunk whose read used up the call's time is not sent", async () => {
+  const google = new FakeGoogle();
+  let reads = 0;
+  let slowFrom = Infinity;
+  const readAt: ReadAt = async (path, position, length) => {
+    if (++reads >= slowFrom) google.now += 40_000;
+    const { open } = await import("node:fs/promises");
+    const fh = await open(path, "r");
+    try {
+      const buf = Buffer.alloc(length);
+      await fh.read(buf, 0, length, position);
+      return buf;
+    } finally {
+      await fh.close();
+    }
+  };
+  const h = await harness(undefined, google, { readAt });
+  google.msPerChunk = 30_000;
+  const file = videoFile(2 * MiB);
+  assert.equal((await call(h, "youtube_video_upload", { ...BASE, filePath: file })).bytesConfirmed, MiB);
+  // The continue call's two fingerprint reads are fast; reading the chunk takes 40 s.
+  reads = 0;
+  slowFrom = 3;
+  const sent = chunkPuts(h).length;
+  const out = await call(h, "youtube_video_upload_continue", { filePath: file });
+  assert.equal(chunkPuts(h).length, sent, "the chunk was not sent after its read used up the budget");
+  assert.equal(out.state, "in_progress");
+  assert.equal(out.videoCreated, false, "the record does not claim the last bytes went out");
+  assert.match(out.stoppedBecause, /time ran out/);
+});
+
+test("property 5: the publishAt guard is checked after the chunk is read, against the wall clock at that moment", async () => {
+  const wall = { t: Date.parse("2030-01-01T00:00:00Z") };
+  const google = new FakeGoogle();
+  let reads = 0;
+  let jumpOnRead = Infinity;
+  const readAt: ReadAt = async (path, position, length) => {
+    // The wall clock jumps (the machine slept) while the chunk is read; the
+    // monotonic clock does not move.
+    if (++reads === jumpOnRead) wall.t += 60_000;
+    const { open } = await import("node:fs/promises");
+    const fh = await open(path, "r");
+    try {
+      const buf = Buffer.alloc(length);
+      await fh.read(buf, 0, length, position);
+      return buf;
+    } finally {
+      await fh.close();
+    }
+  };
+  const h = await harness(undefined, google, { wall, readAt });
+  google.msPerChunk = 30_000;
+  const file = videoFile(2 * MiB);
+  const publishAt = "2030-01-01T00:11:00Z";
+  assert.equal((await call(h, "youtube_video_upload", { ...BASE, filePath: file, publishAt })).bytesConfirmed, MiB);
+  // The continue call starts 50 s before publishAt: its final chunk could be
+  // in flight for at most 44 s, so it may go. The read then takes a minute
+  // of wall-clock time.
+  google.msPerChunk = 0;
+  wall.t = Date.parse(publishAt) - 50_000 - google.now;
+  // Reads 1 and 2 fingerprint the file; read 3 is the chunk.
+  reads = 0;
+  jumpOnRead = 3;
+  const sent = chunkPuts(h).length;
+  const out = await call(h, "youtube_video_upload_continue", { filePath: file });
+  assert.equal(chunkPuts(h).length, sent, "the final chunk was not sent");
+  assert.equal(google.complete, false);
+  assert.match(out.error, /publishAt/);
+  assert.equal(out.videoCreated, false);
+});
+
+test("property 6: a 201 whose body is not JSON is recorded as completed with the id unknown, keeping the session to read it", async () => {
+  const h = await harness();
+  h.google.nonJsonVideoBodies = 1;
+  const file = videoFile(MiB);
+  const out = await call(h, "youtube_video_upload", { ...BASE, filePath: file });
+  assert.equal(out.state, "completed_id_unknown");
+  assert.equal(out.videoCreated, true);
+  assert.equal(out.videoId, undefined);
+  assert.match(out.error, /not JSON/);
+  assert.match(out.next, /youtube_video_upload_continue/);
+  const records = Object.values(recordFiles(h)).map((t) => JSON.parse(t));
+  assert.equal(records.length, 1);
+  assert.equal(records[0].state, "completed_id_unknown");
+  assert.equal(records[0].video, undefined, "no video id is recorded, empty or otherwise");
+  assert.ok(records[0].sessionUri, "the session is kept so the id can be read");
+  assert.match((await call(h, "youtube_video_upload", { ...BASE, filePath: file })).error, /already uploaded/);
+  assert.match((await call(h, "youtube_video_upload_abandon", { filePath: file })).error, /nothing to abandon/);
+
+  const after = await call(h, "youtube_video_upload_continue", { filePath: file });
+  assert.equal(after.state, "completed");
+  assert.equal(after.videoId, VIDEO_ID);
+  assert.equal(h.google.sessionsStarted, 1);
+  assert.equal(chunkPuts(h).length, 1, "the id was read with a status query, nothing re-sent");
+  assert.ok(!allRecordsText(h).includes("FAKE-SESSION-SECRET"));
+});
+
+test("property 6: when the session has expired, an unknown id stays unknown and the video is never reported missing", async () => {
+  const h = await harness();
+  h.google.nonJsonVideoBodies = 1;
+  const file = videoFile(MiB);
+  await call(h, "youtube_video_upload", { ...BASE, filePath: file });
+  h.google.expired = true;
+  const out = await call(h, "youtube_video_upload_continue", { filePath: file });
+  assert.equal(out.state, "completed_id_unknown");
+  assert.equal(out.videoCreated, true);
+  assert.match(out.next, /channel's uploads/);
+  const again = await call(h, "youtube_video_upload_continue", { filePath: file });
+  assert.equal(again.state, "completed_id_unknown");
+  assert.ok(!allRecordsText(h).includes("FAKE-SESSION-SECRET"));
 });

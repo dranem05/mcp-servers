@@ -34,9 +34,9 @@ const getLoaded = (): LoadedCredentials => {
 const server = createServer({
   getAuth: () => getLoaded().client,
   getScopes: () => getLoaded().scopes,
-  // Beside the credentials file: it holds upload session addresses, which
-  // are secrets of the same kind (see upload-state.ts).
-  uploadStatePath: join(opts.tokenDir, `youtube-${opts.slug}-uploads.json`),
+  // Beside the credentials file: the records hold upload session addresses,
+  // which are secrets of the same kind (see upload-state.ts).
+  uploadDir: join(opts.tokenDir, `youtube-${opts.slug}-uploads`),
 });
 const transport = new StdioServerTransport();
 await server.connect(transport);

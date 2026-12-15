@@ -1,23 +1,35 @@
-import { chmodSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
-import { dirname } from "node:path";
+import { randomUUID } from "node:crypto";
+import { chmod, link, mkdir, readdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
+import { join } from "node:path";
 
 // The record of every video upload this server has started, kept on disk so
 // that whether a video exists can still be answered after the call that
 // started it was cut off, the client gave up, or the server restarted.
 //
-// The file holds each in-progress upload's resumable session URI. Anyone
-// holding that URI can send bytes into the upload, so it is a secret: it is
-// never put in a tool result, an error or a log, and the file is written
-// with mode 0600 in a directory created with mode 0700. By default the file
-// sits beside the credentials file, whose refresh token is a strictly
-// larger power over the same channel, so keeping the URI there gives it to
-// no one who could not already upload. The URI is deleted from the record
-// as soon as the upload completes, fails, or is abandoned.
+// Each upload has its own record file in one directory. There is no shared
+// file and no lock: a record is created with an exclusive create, so two
+// processes starting the same content cannot both win, and only the
+// process that owns a record ever rewrites it (a temporary file renamed
+// over it). Records for different content never touch the same file.
 //
-// Several server processes may share the file (one per client session).
-// Every read-modify-write holds an exclusive lock file beside it, and a call
-// that is running an upload marks the record as claimed, so a second process
-// never sends into the same session at the same time.
+// A record is found by the content fingerprint of the video file alone
+// (size plus a hash of its first and last bytes); the file name is derived
+// from it. The path the upload began from is kept for display only.
+//
+// Records for one content are numbered: <key>.<n>.json. The highest number
+// is the current record. A new upload of that content (after a failed or
+// abandoned one, or a deliberate upload_again) creates number n+1, so the
+// records of earlier videos are kept. A process taking over an upload from
+// an owner that has exited also creates n+1 (a copy naming itself as the
+// owner) and then removes n, which makes the takeover exclusive too.
+//
+// A record holds the upload's resumable session URI while it is in
+// progress. Anyone holding that URI can send bytes into the upload, so it
+// is a secret: it is never put in a tool result, an error or a log, record
+// files are mode 0600 in a directory of mode 0700, and the URI is deleted
+// from the record once the upload completes, fails, expires or is
+// abandoned. By default the directory sits beside the credentials file,
+// whose refresh token is a strictly larger power over the same channel.
 
 export type UploadState =
   // The session-start request was about to be sent or got no clear answer;
@@ -25,6 +37,10 @@ export type UploadState =
   | "starting"
   | "in_progress"
   | "completed"
+  // Google confirmed the upload (HTTP 200/201) but the video id could not
+  // be read from its answer. The video exists; the session is kept so a
+  // status query can read the id.
+  | "completed_id_unknown"
   // Google no longer knows the session (404/410).
   | "expired"
   // Google refused the upload outright; it did not complete.
@@ -48,13 +64,22 @@ export interface StoredVideo {
   title?: string;
 }
 
+// The server process that runs an upload. `id` is random per process, so a
+// later process that happens to get the same pid is not taken for it.
+export interface Owner {
+  pid: number;
+  id: string;
+}
+
+export const THIS_PROCESS: Owner = { pid: process.pid, id: randomUUID() };
+
 export interface UploadRecord {
   // Random local id, for telling records apart; not a Google id.
   uploadId: string;
-  // The real path (symlinks resolved) of the file the upload began from.
+  // The real path of the file when the upload began. Shown in messages
+  // only; never used to find a record.
   filePath: string;
-  // Size plus a hash of the file's first and last bytes, so a moved or
-  // copied file is still matched to its upload.
+  // Size plus a hash of the file's first and last bytes.
   fingerprint: string;
   sizeBytes: number;
   mtimeMs: number;
@@ -62,6 +87,7 @@ export interface UploadRecord {
   chunkBytes: number;
   requested: RequestedVideo;
   state: UploadState;
+  owner: Owner;
   sessionUri?: string;
   // Bytes Google last confirmed it holds.
   bytesConfirmed: number;
@@ -72,177 +98,145 @@ export interface UploadRecord {
   // since has shown the upload incomplete: the video may exist.
   finalBytesSent: boolean;
   video?: StoredVideo;
-  // Why a failed or expired upload ended.
+  // Why a failed or expired upload ended, or why a completed upload's id is unknown.
   detail?: string;
-  // Set while a call is running this upload; see CLAIM_STALE_MS.
-  claim?: { owner: string; at: string };
   startedAt: string;
   updatedAt: string;
 }
 
-// The lock is held only for one read-modify-write (milliseconds), so a lock
-// older than LOCK_STALE_MS was left by a process that died holding it.
-// Waiting at most LOCK_WAIT_MS, which is longer, always gets past such a
-// lock, and both fit in the gap between a call's budget and the client's
-// timeout.
-export const LOCK_STALE_MS = 3_000;
-export const LOCK_WAIT_MS = 4_000;
-const LOCK_POLL_MS = 5;
-
-// A claim is released when its call ends. One left by a process that died
-// is ignored once it is older than any call can run.
-export const CLAIM_STALE_MS = 90_000;
-
-function sleepSync(ms: number): void {
-  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+// Whether `owner` is a server process other than this one that is still
+// running. A process that exists but belongs to another user (EPERM) counts
+// as running. A pid reused by an unrelated process also counts as running,
+// which errs toward refusing rather than sending into a session twice.
+export function ownedByOtherLiveProcess(owner: Owner): boolean {
+  if (owner.id === THIS_PROCESS.id) return false;
+  try {
+    process.kill(owner.pid, 0);
+    return true;
+  } catch (e) {
+    return (e as NodeJS.ErrnoException).code === "EPERM";
+  }
 }
 
-export function claimIsLive(record: UploadRecord, owner: string, nowMs: number): boolean {
-  const c = record.claim;
-  return c !== undefined && c.owner !== owner && nowMs - Date.parse(c.at) < CLAIM_STALE_MS;
+// A record file as found on disk.
+export interface StoredRecord {
+  record: UploadRecord;
+  seq: number;
+  path: string;
 }
 
-export const CLAIMED_ELSEWHERE =
-  "This upload is being run right now by another server process sharing this state file. Wait for that call to finish, then call again. Nothing was sent.";
+const FINGERPRINT_RE = /^(\d+):([0-9a-f]{64})$/;
+const RECORD_NAME_RE = /^(\d+-[0-9a-f]{64})\.(\d+)\.json$/;
 
-interface StateFile {
-  version: 1;
-  uploads: UploadRecord[];
+// The file-name stem for a fingerprint.
+export function recordKey(fingerprint: string): string {
+  const m = FINGERPRINT_RE.exec(fingerprint);
+  if (!m) throw new Error(`Not a content fingerprint: ${fingerprint}`);
+  return `${m[1]}-${m[2]}`;
 }
 
 export class UploadStore {
   constructor(
-    readonly path: string,
+    readonly dir: string,
     private readonly now: () => Date = () => new Date()
   ) {}
 
-  // Read fresh on every call, so a second server process sharing the file
-  // sees what the first recorded. A file that can't be parsed is an error,
-  // never silently replaced: it may hold the only record of a session.
-  load(): UploadRecord[] {
-    if (!existsSync(this.path)) return [];
-    let parsed: StateFile;
+  private async ensureDir(): Promise<void> {
+    await mkdir(this.dir, { recursive: true, mode: 0o700 });
+    await chmod(this.dir, 0o700);
+  }
+
+  // Every record for this content, oldest first. A takeover briefly leaves
+  // two files for one upload; the newer one is the record. A file that
+  // cannot be parsed is an error and is left as it is: it may be the only
+  // record of a session.
+  async history(fingerprint: string): Promise<StoredRecord[]> {
+    const key = recordKey(fingerprint);
+    let names: string[];
     try {
-      parsed = JSON.parse(readFileSync(this.path, "utf-8"));
-    } catch {
-      throw new Error(
-        `The upload state file ${this.path} could not be read as JSON. It is left as it is; move it aside only after checking the channel for videos it may record.`
-      );
+      names = await readdir(this.dir);
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code === "ENOENT") return [];
+      throw e;
     }
-    if (parsed?.version !== 1 || !Array.isArray(parsed.uploads)) {
-      throw new Error(`The upload state file ${this.path} has an unexpected format. It is left as it is.`);
-    }
-    return parsed.uploads;
-  }
-
-  // The most recent record matching `match`.
-  latest(match: (r: UploadRecord) => boolean): UploadRecord | undefined {
-    const matches = this.load().filter(match);
-    return matches[matches.length - 1];
-  }
-
-  allSessionUris(): string[] {
-    return this.load()
-      .map((r) => r.sessionUri)
-      .filter((u): u is string => typeof u === "string");
-  }
-
-  // Inserts or replaces the record with this uploadId.
-  put(record: UploadRecord): void {
-    this.update((uploads) => this.upsert(uploads, record));
-  }
-
-  // Adds a new record after `check` accepts the records already there, in
-  // one locked step, so two processes cannot both start the same file.
-  insert(record: UploadRecord, check: (uploads: UploadRecord[]) => void): void {
-    this.update((uploads) => {
-      check(uploads);
-      this.upsert(uploads, record);
-    });
-  }
-
-  // Marks the record as run by `owner` and returns it as stored, or throws
-  // if another live owner holds it.
-  claim(uploadId: string, owner: string): UploadRecord {
-    let claimed: UploadRecord | undefined;
-    this.update((uploads) => {
-      const r = uploads.find((u) => u.uploadId === uploadId);
-      if (!r) throw new Error("The upload record is no longer in the state file. Nothing was sent.");
-      if (claimIsLive(r, owner, this.now().getTime())) throw new Error(CLAIMED_ELSEWHERE);
-      r.claim = { owner, at: this.now().toISOString() };
-      r.updatedAt = this.now().toISOString();
-      claimed = r;
-    });
-    return claimed!;
-  }
-
-  // Drops `owner`'s claim on the record, if it still holds it.
-  release(uploadId: string, owner: string): void {
-    this.update((uploads) => {
-      const r = uploads.find((u) => u.uploadId === uploadId);
-      if (r?.claim?.owner === owner) delete r.claim;
-    });
-  }
-
-  private upsert(uploads: UploadRecord[], record: UploadRecord): void {
-    record.updatedAt = this.now().toISOString();
-    const i = uploads.findIndex((r) => r.uploadId === record.uploadId);
-    if (i >= 0) uploads[i] = record;
-    else uploads.push(record);
-  }
-
-  // Reads, changes and writes the file under the lock. The write is atomic
-  // (a temporary file renamed over it) with mode 0600.
-  private update(change: (uploads: UploadRecord[]) => void): void {
-    mkdirSync(dirname(this.path), { recursive: true, mode: 0o700 });
-    this.withLock(() => {
-      const uploads = this.load();
-      change(uploads);
-      const tmp = `${this.path}.${process.pid}.tmp`;
-      const file: StateFile = { version: 1, uploads };
-      writeFileSync(tmp, JSON.stringify(file, null, 2), { mode: 0o600 });
-      chmodSync(tmp, 0o600);
-      renameSync(tmp, this.path);
-    });
-  }
-
-  private withLock(fn: () => void): void {
-    const lockPath = `${this.path}.lock`;
-    const deadline = Date.now() + LOCK_WAIT_MS;
-    for (;;) {
+    const found: StoredRecord[] = [];
+    for (const name of names) {
+      const m = RECORD_NAME_RE.exec(name);
+      if (!m || m[1] !== key) continue;
+      const path = join(this.dir, name);
+      let text: string;
       try {
-        closeSync(openSync(lockPath, "wx", 0o600));
-        break;
+        text = await readFile(path, "utf-8");
       } catch (e) {
-        if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
+        if ((e as NodeJS.ErrnoException).code === "ENOENT") continue; // removed by a takeover
+        throw e;
       }
-      let age: number;
+      let record: UploadRecord;
       try {
-        age = Date.now() - statSync(lockPath).mtimeMs;
+        record = JSON.parse(text);
       } catch {
-        continue; // released between the two calls
+        throw new Error(
+          `The upload record ${path} could not be read as JSON. It is left as it is; move it aside only after checking the channel for a video it may record.`
+        );
       }
-      if (age > LOCK_STALE_MS) {
-        try {
-          unlinkSync(lockPath);
-        } catch {
-          // another waiter removed it first
-        }
-        continue;
+      if (typeof record?.uploadId !== "string" || record.fingerprint !== fingerprint) {
+        throw new Error(`The upload record ${path} has an unexpected format. It is left as it is.`);
       }
-      if (Date.now() >= deadline) {
-        throw new Error(`The upload state file stayed locked by another process for ${LOCK_WAIT_MS / 1000} s, so this step was not recorded. Call again.`);
-      }
-      sleepSync(LOCK_POLL_MS);
+      found.push({ record, seq: Number(m[2]), path });
     }
+    found.sort((a, b) => a.seq - b.seq);
+    const newest = new Map(found.map((f) => [f.record.uploadId, f.seq]));
+    return found.filter((f) => newest.get(f.record.uploadId) === f.seq);
+  }
+
+  // Writes `record` as number `seq` for its content, only if that file does
+  // not exist. Returns undefined when another process got there first. The
+  // record is written in full to a temporary file and then hard-linked into
+  // place, which fails if the name exists, so no reader ever sees a partly
+  // written record.
+  async create(record: UploadRecord, seq: number): Promise<StoredRecord | undefined> {
+    await this.ensureDir();
+    const path = join(this.dir, `${recordKey(record.fingerprint)}.${seq}.json`);
+    record.updatedAt = this.now().toISOString();
+    const tmp = await this.writeTemp(path, record);
     try {
-      fn();
+      await link(tmp, path);
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code === "EEXIST") return undefined;
+      throw e;
     } finally {
-      try {
-        unlinkSync(lockPath);
-      } catch {
-        // already gone
-      }
+      await unlink(tmp).catch(() => {});
     }
+    return { record, seq, path };
+  }
+
+  // Rewrites a record this process owns.
+  async save(entry: StoredRecord): Promise<void> {
+    entry.record.updatedAt = this.now().toISOString();
+    const tmp = await this.writeTemp(entry.path, entry.record);
+    try {
+      await rename(tmp, entry.path);
+    } catch (e) {
+      await unlink(tmp).catch(() => {});
+      throw e;
+    }
+  }
+
+  // Makes this process the owner of an upload whose owner has exited.
+  // Returns undefined when another process took it over, or started a new
+  // upload of the same content, first.
+  async takeOver(entry: StoredRecord): Promise<StoredRecord | undefined> {
+    const record: UploadRecord = { ...entry.record, owner: THIS_PROCESS };
+    const taken = await this.create(record, entry.seq + 1);
+    if (!taken) return undefined;
+    await unlink(entry.path).catch(() => {});
+    return taken;
+  }
+
+  private async writeTemp(target: string, record: UploadRecord): Promise<string> {
+    const tmp = `${target}.${process.pid}.${randomUUID()}.tmp`;
+    await writeFile(tmp, JSON.stringify(record, null, 2), { mode: 0o600, flag: "wx" });
+    await chmod(tmp, 0o600);
+    return tmp;
   }
 }

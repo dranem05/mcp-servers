@@ -26,12 +26,14 @@ import { defaultFetch, FetchLike, NoResponseError, apiError, readJson, redact, s
 import { UploadStore } from "./upload-state.js";
 import {
   buildSessionStart,
-  checkVideoFile,
   chunkBytesFor,
+  defaultReadAt,
   DEFAULT_CHUNK_MIB,
+  inspectVideoFile,
   MAX_CHUNK_MIB,
   MAX_TAGS_LENGTH,
   PUBLISH_AT_MIN_LEAD_MS,
+  ReadAt,
   tokenWithin,
   UPLOAD_BUDGET_MS,
   UploadBudget,
@@ -46,15 +48,17 @@ export interface ServerContext {
   // Scopes granted on the current credentials, per the credentials file
   // (see auth.ts). Used for pre-flight scope checks on write tools.
   getScopes: () => string[];
-  // Where the upload tools record their uploads (see upload-state.ts). The
-  // upload tools refuse to run without it.
-  uploadStatePath?: string;
+  // The directory where the upload tools keep one record file per upload
+  // (see upload-state.ts). The upload tools refuse to run without it.
+  uploadDir?: string;
   // Test seams for the upload tools; real implementations by default.
   fetch?: FetchLike;
   // Milliseconds from a monotonic clock, for each call's time budget.
   clock?: () => number;
   sleep?: (ms: number) => Promise<void>;
   now?: () => Date;
+  // Reads a byte range of a video file.
+  readAt?: ReadAt;
 }
 
 function textResult(data: unknown): { content: Array<{ type: "text"; text: string }> } {
@@ -679,17 +683,16 @@ export function createServer(ctx: ServerContext): McpServer {
   const clock = ctx.clock ?? (() => performance.now());
   const sleep = ctx.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
   const now = ctx.now ?? (() => new Date());
+  const readAt = ctx.readAt ?? defaultReadAt;
   const secrets = new Set<string>();
-  let store: UploadStore | undefined;
   let uploader: VideoUploader | undefined;
 
-  function getUploader(): { store: UploadStore; uploader: VideoUploader } {
-    if (!ctx.uploadStatePath) {
-      throw new Error("This server has no upload state file configured, so it cannot track uploads. Nothing was sent.");
+  function getUploader(): VideoUploader {
+    if (!ctx.uploadDir) {
+      throw new Error("This server has no upload record directory configured, so it cannot track uploads. Nothing was sent.");
     }
-    store ??= new UploadStore(ctx.uploadStatePath, now);
-    uploader ??= new VideoUploader({ fetch: fetchFn, getToken, store, clock, sleep, now, secrets });
-    return { store, uploader };
+    uploader ??= new VideoUploader({ fetch: fetchFn, getToken, store: new UploadStore(ctx.uploadDir, now), clock, sleep, now, readAt, secrets });
+    return uploader;
   }
 
   async function getToken(): Promise<string> {
@@ -698,15 +701,10 @@ export function createServer(ctx: ServerContext): McpServer {
     return res.token;
   }
 
+  // Every token and session URI this server has seen; the uploader adds each
+  // session URI it reads from a record.
   function knownSecrets(): string[] {
-    const out = [...secrets];
-    try {
-      if (store) out.push(...store.allSessionUris());
-    } catch {
-      // An unreadable state file has no URIs to add; the pattern redaction
-      // still covers upload_id values.
-    }
-    return out;
+    return [...secrets];
   }
 
   function safeResult(data: unknown): { content: Array<{ type: "text"; text: string }> } {
@@ -750,9 +748,9 @@ export function createServer(ctx: ServerContext): McpServer {
         "Upload a local video file to the authorized channel (videos.insert, resumable upload). " +
         BUDGET_NOTE +
         `The file is sent in chunks (${DEFAULT_CHUNK_MIB} MiB by default); what does not fit in one call is left for youtube_video_upload_continue, which carries on from the byte Google holds. ` +
-        "Progress, including the upload's session address, is recorded in a state file beside the credentials (mode 0600) and is never returned. " +
+        "Progress, including the upload's session address, is recorded in one file per upload in a directory beside the credentials (mode 0600) and is never returned. " +
         RESULT_NOTE +
-        "A file that already has an upload in progress is refused (continue or abandon it instead), as is a file already uploaded unless upload_again is true; a file is matched by its path and by its content, so a moved or copied file counts as the same. " +
+        "Uploads are identified by the file's content (size and a hash of its first and last MiB), never by its path: content that already has an upload in progress is refused (continue or abandon it instead), as is content already uploaded unless upload_again is true, wherever the file now is; new content at a path used before uploads normally. " +
         "When the upload completes, the result reports what YouTube stored (videoId, privacyStatus, uploadStatus, publishAt) and says plainly if the stored privacy or publish time differs from what was asked. " +
         `Rejects, before sending: a relative path; a missing, unreadable, empty or over-256-GiB file; a title that is empty, over 100 characters or contains < or >; a description over 5000 characters or with < or >; tags over ${MAX_TAGS_LENGTH} characters as YouTube counts them; a non-numeric categoryId; publishAt that is not an ISO 8601 date-time with timezone, is less than ${PUBLISH_AT_MIN_LEAD_MS / 60_000} minutes away, or is given without privacyStatus private. ` +
         "privacyStatus and selfDeclaredMadeForKids are required (YouTube would otherwise default to public). videos.insert costs 1 unit of a separate upload quota (100 uploads a day by default). " +
@@ -786,12 +784,12 @@ export function createServer(ctx: ServerContext): McpServer {
         const { filePath, upload_again, dry_run, ...rest } = args;
         const input = { filePath, ...rest };
         const { publishAt } = validateVideoUpload(input, now().getTime());
-        const file = checkVideoFile(filePath);
+        const uploader = getUploader();
+        const file = await inspectVideoFile(filePath, budget, extra.signal, readAt);
         assertScope(ctx.getScopes(), VIDEO_UPLOAD_SCOPES, "Uploading a video");
-        const { uploader } = getUploader();
-        uploader.checkCanStart(file, upload_again === true);
 
         if (dry_run === true) {
+          await uploader.checkCanStart(file, upload_again === true);
           const req = buildSessionStart(input, file, publishAt);
           const chunkBytes = chunkBytesFor(input);
           return safeResult({
@@ -809,7 +807,7 @@ export function createServer(ctx: ServerContext): McpServer {
               {
                 step: `send the file in ${Math.ceil(file.sizeBytes / chunkBytes)} chunk(s) of up to ${chunkBytes} bytes, as many per call as fit in about ${UPLOAD_BUDGET_MS / 1000} s`,
                 method: "PUT",
-                url: "<session address returned by Google; kept in the upload state file, never shown>",
+                url: "<session address returned by Google; kept in the upload record, never shown>",
                 headers: { "Content-Type": file.mimeType, "Content-Range": `bytes <first>-<last>/${file.sizeBytes}` },
               },
             ],
@@ -831,9 +829,9 @@ export function createServer(ctx: ServerContext): McpServer {
         "If the upload had in fact completed (for example the last response was lost), it reports the video without sending anything. " +
         BUDGET_NOTE +
         RESULT_NOTE +
-        "The upload is found by the file's path or, for a moved file, its content; a file that is gone or changed can still be checked when its last bytes were already sent. " +
-        "Otherwise refuses a file that changed since the upload began. Sends no chunk that could still be in flight at a requested publishAt, since finishing after it would publish at once. " +
-        "Refused while another server process sharing the state file is running the same upload. " +
+        "The upload is found by the content of the file now at filePath, never by the path, so the file must still be readable there; a different file at that path is not matched. " +
+        "Refuses a file whose modification time changed since the upload began, unless its last bytes were already sent (then it only asks Google). Sends no chunk that could still be in flight at a requested publishAt, since finishing after it would publish at once. " +
+        "Refused while another server process that is still running owns the upload; once that process has exited, this one takes the upload over. " +
         STRICT_NOTE +
         "dry_run: true runs the same checks, reports what this server has recorded and what the real call would do, and sends nothing. " +
         "Requires the same scopes as youtube_video_upload.",
@@ -846,8 +844,8 @@ export function createServer(ctx: ServerContext): McpServer {
       const budget = new UploadBudget(clock);
       try {
         assertScope(ctx.getScopes(), VIDEO_UPLOAD_SCOPES, "Continuing a video upload");
-        const { uploader } = getUploader();
-        if (dry_run === true) return safeResult(uploader.dryContinue(filePath, budget));
+        const uploader = getUploader();
+        if (dry_run === true) return safeResult(await uploader.dryContinue(filePath, budget, extra.signal));
         return safeResult(await uploader.continueUpload(filePath, extra.signal, budget));
       } catch (e) {
         return safeError(e);
@@ -861,7 +859,7 @@ export function createServer(ctx: ServerContext): McpServer {
       description:
         "Drop an unfinished upload of this file so it is never sent to again, allowing a fresh youtube_video_upload. " +
         "If the last bytes were ever sent, it first asks Google whether the upload completed; if it did, it reports the video and abandons nothing, and if Google cannot be reached it refuses. " +
-        "Works for a file that has since moved, changed or gone. " +
+        "The upload is found by the content of the file now at filePath (a moved file is found; a deleted or rewritten one is not). " +
         "The session is left to expire at Google. " +
         STRICT_NOTE +
         "Requires the same scopes as youtube_video_upload.",
@@ -873,7 +871,7 @@ export function createServer(ctx: ServerContext): McpServer {
       const budget = new UploadBudget(clock);
       try {
         assertScope(ctx.getScopes(), VIDEO_UPLOAD_SCOPES, "Abandoning a video upload");
-        const { uploader } = getUploader();
+        const uploader = getUploader();
         return safeResult(await uploader.abandon(filePath, extra.signal, budget));
       } catch (e) {
         return safeError(e);
