@@ -1,0 +1,156 @@
+// Reels: input checks for the video, the time budget of a Reel call, and
+// the record file of Reel containers this server created.
+import { readFileSync, statSync } from "node:fs";
+import { extname, isAbsolute, join } from "node:path";
+import { assertSlug, writeJsonAtomic } from "./credentials.js";
+import { MIN_REQUEST_MS, NOTHING_SENT, PUBLISH_BUDGET_MS } from "./publish.js";
+
+// Meta's documented Reel limits: at most 300 MB (counted here in decimal
+// megabytes, the stricter reading), MP4 or MOV, 3 s to 15 min long.
+export const REEL_MAX_BYTES = 300 * 1000 * 1000;
+export const REEL_VIDEO_EXTENSIONS = [".mp4", ".mov"];
+export const THUMB_OFFSET_MAX_MS = 15 * 60 * 1000;
+// Instagram's limit on a comment's length is not documented for the API;
+// the caption limit is used, the same as the app's.
+export const COMMENT_MAX = 2200;
+// Meta expires an unpublished container after 24 hours. Records are kept a
+// while longer, so the status tool can still explain an old container id.
+export const RECORD_RETAIN_DAYS = 7;
+// Time an upload leaves at the end of its call, for one status read and
+// the result.
+export const UPLOAD_TAIL_MS = 3_000;
+
+export interface VideoFile {
+  path: string;
+  size: number;
+  mtimeMs: number;
+}
+
+// Checks a local video before anything is sent: an absolute path to an
+// existing, non-empty regular .mp4 or .mov file within Meta's size limit.
+// The size and modification time identify the file, so an upload continued
+// later can refuse a file that changed in between.
+export function validateVideoPath(path: string): VideoFile {
+  if (path.includes("\0")) throw new Error(`video_path contains a NUL character. ${NOTHING_SENT}`);
+  if (!isAbsolute(path)) {
+    throw new Error(`video_path must be an absolute path (the server's working directory is not the caller's). ${NOTHING_SENT}`);
+  }
+  const ext = extname(path).toLowerCase();
+  if (!REEL_VIDEO_EXTENSIONS.includes(ext)) {
+    throw new Error(`video_path must be an MP4 or MOV file (${REEL_VIDEO_EXTENSIONS.join(", ")}); got ${JSON.stringify(ext || "no extension")}. ${NOTHING_SENT}`);
+  }
+  let st;
+  try {
+    st = statSync(path);
+  } catch (e) {
+    const code = (e as NodeJS.ErrnoException)?.code;
+    throw new Error(`video_path could not be read (${code === "ENOENT" ? "no such file" : code ?? "unknown error"}). ${NOTHING_SENT}`);
+  }
+  if (!st.isFile()) throw new Error(`video_path is not a regular file. ${NOTHING_SENT}`);
+  if (st.size === 0) throw new Error(`video_path is an empty file. ${NOTHING_SENT}`);
+  if (st.size > REEL_MAX_BYTES) {
+    throw new Error(`video_path is ${st.size} bytes; Meta's limit for a Reel is 300 MB (${REEL_MAX_BYTES} bytes). ${NOTHING_SENT}`);
+  }
+  return { path, size: st.size, mtimeMs: st.mtimeMs };
+}
+
+// Tracks one Reel call's time on a monotonic clock (milliseconds): the
+// call finishes within PUBLISH_BUDGET_MS of starting, like the publish
+// tools, so its result arrives before a client's 60 s timeout.
+export class CallBudget {
+  private readonly end: number;
+
+  constructor(private readonly clock: () => number) {
+    this.end = clock() + PUBLISH_BUDGET_MS;
+  }
+
+  // The timeout for a request: `capMs`, cut to the time left less `keepMs`.
+  // Undefined when that is under MIN_REQUEST_MS, meaning the request must
+  // not be started. A whole millisecond, as AbortSignal.timeout requires.
+  requestTimeout(capMs: number, keepMs = 0): number | undefined {
+    const left = Math.floor(Math.min(capMs, this.end - this.clock() - keepMs));
+    return left >= MIN_REQUEST_MS ? left : undefined;
+  }
+}
+
+export type UploadState = "not started" | "incomplete" | "complete";
+
+export interface ReelRecord {
+  container_id: string;
+  // The professional account the container was created on.
+  account_id: string;
+  created_at: string;
+  source: "file" | "url";
+  // For a local file: where it was read from and what identified it.
+  video_path?: string;
+  file_size?: number;
+  file_mtime_ms?: number;
+  upload?: UploadState;
+  // Set before media_publish is sent, so a retry can never send a second
+  // one for this container.
+  publish?: { sent_at: string; outcome: "unknown" | "published"; media_id?: string };
+}
+
+export function reelRecordsPath(tokenDir: string, slug: string): string {
+  assertSlug(slug);
+  return join(tokenDir, `instagram-${slug}-reels.json`);
+}
+
+function isRecord(r: any): r is ReelRecord {
+  return (
+    r !== null &&
+    typeof r === "object" &&
+    typeof r.container_id === "string" &&
+    typeof r.account_id === "string" &&
+    typeof r.created_at === "string" &&
+    (r.source === "file" || r.source === "url")
+  );
+}
+
+// The Reel containers this server created, in a JSON file next to the
+// credentials (mode 0600). It is what lets publishing refuse a container
+// that is not this account's or that was already sent for publishing, and
+// lets the status tool list containers whose create call's result never
+// reached the client. Read on every use; written atomically.
+export class ReelRecords {
+  constructor(
+    readonly path: string,
+    private readonly now: () => Date
+  ) {}
+
+  all(): ReelRecord[] {
+    let raw: string;
+    try {
+      raw = readFileSync(this.path, "utf-8");
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException)?.code === "ENOENT") return [];
+      throw this.unreadable((e as NodeJS.ErrnoException)?.code ?? String(e));
+    }
+    let parsed: any;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      throw this.unreadable("not valid JSON");
+    }
+    if (!Array.isArray(parsed?.reels) || !parsed.reels.every(isRecord)) throw this.unreadable("unexpected contents");
+    return parsed.reels;
+  }
+
+  get(containerId: string): ReelRecord | undefined {
+    return this.all().find((r) => r.container_id === containerId);
+  }
+
+  // Adds or replaces the record for its container, and drops records older
+  // than RECORD_RETAIN_DAYS.
+  put(record: ReelRecord): void {
+    const cutoff = this.now().getTime() - RECORD_RETAIN_DAYS * 86_400_000;
+    const kept = this.all().filter((r) => r.container_id !== record.container_id && !(Date.parse(r.created_at) < cutoff));
+    writeJsonAtomic(this.path, { reels: [...kept, record] });
+  }
+
+  private unreadable(why: string): Error {
+    return new Error(
+      `Could not read the Reel record file ${this.path} (${why}). Fix or remove it; until then Reels cannot be created, continued or published.`
+    );
+  }
+}

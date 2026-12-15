@@ -2,7 +2,22 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { expiryStatus, TokenManager } from "./credentials.js";
 import { chooseAccount, listAssignedAccounts } from "./accounts.js";
-import { buildUrl, FetchLike, graphGet, graphGetPaged, graphPost, InstagramApiError, Params, redact } from "./graph.js";
+import { readFileSync, statSync } from "node:fs";
+import {
+  buildUrl,
+  FetchLike,
+  graphGet,
+  graphGetPaged,
+  graphPost,
+  graphPostComment,
+  InstagramApiError,
+  Params,
+  redact,
+  RequestCanceledError,
+  RUPLOAD_HOST,
+  ruploadPost,
+  ruploadUrl,
+} from "./graph.js";
 import { resolveWeeklyRange, toUnix, withinLagWindow } from "./dates.js";
 import {
   ACCOUNT_METRICS,
@@ -29,10 +44,26 @@ import {
   PUBLISH_RESERVE_MS,
   PublishBudget,
   STATUS_TIMEOUT_MS,
+  assertEncodable,
+  NOTHING_SENT,
+  textLength,
   validateAltText,
   validateCaption,
   validateImageUrl,
+  validatePublicUrl,
 } from "./publish.js";
+import {
+  CallBudget,
+  COMMENT_MAX,
+  RECORD_RETAIN_DAYS,
+  ReelRecord,
+  ReelRecords,
+  reelRecordsPath,
+  THUMB_OFFSET_MAX_MS,
+  UPLOAD_TAIL_MS,
+  UploadState,
+  validateVideoPath,
+} from "./reels.js";
 
 export interface ServerContext {
   slug: string;
@@ -397,10 +428,11 @@ export function createServer(ctx: ServerContext): McpServer {
   // still in flight.
   let publishInFlight = false;
 
-  type PublishKind = "image" | "story";
+  type PublishKind = "image" | "story" | "reel";
   const CHECK_RECENT: Record<PublishKind, string> = {
     image: "Check instagram_recent_media",
     story: "Check instagram_stories",
+    reel: "Check instagram_reel_status or instagram_recent_media",
   };
 
   // The params graphPost would send: it drops undefined and empty values.
@@ -497,6 +529,29 @@ export function createServer(ctx: ServerContext): McpServer {
     }
   }
 
+  // The result once media_publish has returned a media id: the post is
+  // live from here on, so nothing in it may report an error.
+  async function publishedResult(mediaId: string, containerId: string, token: string, budget: PublishBudget): Promise<Record<string, unknown>> {
+    const out: Record<string, unknown> = { published: true, media_id: mediaId, container_id: containerId };
+    if (!/^\d+$/.test(mediaId)) {
+      out.note = "Published. Meta returned a non-numeric media id, so its details were not read. Do not publish again.";
+      return out;
+    }
+    // A whole millisecond, as AbortSignal.timeout requires.
+    const detailsTimeout = Math.floor(Math.min(DETAILS_TIMEOUT_MS, budget.remaining()));
+    if (detailsTimeout < MIN_REQUEST_MS) {
+      out.note = "Published. Its details were not read because this call's time ran out. Do not publish again.";
+      return out;
+    }
+    try {
+      const details = await graphGet(ctx.fetch, url(mediaId, { fields: PUBLISHED_FIELDS.join(",") }), token, detailsTimeout, "publish");
+      Object.assign(out, pick(details, PUBLISHED_FIELDS.filter((f) => f !== "id")));
+    } catch (e) {
+      out.note = `Published, but its details could not be read: ${messageOf(e)}. Do not publish again.`;
+    }
+    return out;
+  }
+
   async function publish(kind: PublishKind, containerParams: Params, dryRun: boolean, budget: PublishBudget, signal: AbortSignal) {
     const { creds, warnings } = tokens.get();
     const token = creds.access_token;
@@ -572,25 +627,7 @@ export function createServer(ctx: ServerContext): McpServer {
         throw publishOutcomeUnknown(kind, containerId, "returned no media id");
       }
 
-      // The post is live from here on, so nothing below may report an error.
-      const out: Record<string, unknown> = { published: true, media_id: mediaId, container_id: containerId };
-      if (!/^\d+$/.test(mediaId)) {
-        out.note = "Published. Meta returned a non-numeric media id, so its details were not read. Do not publish again.";
-        return withWarnings(out, warnings);
-      }
-      // A whole millisecond, as AbortSignal.timeout requires.
-      const detailsTimeout = Math.floor(Math.min(DETAILS_TIMEOUT_MS, budget.remaining()));
-      if (detailsTimeout < MIN_REQUEST_MS) {
-        out.note = "Published. Its details were not read because this call's time ran out. Do not publish again.";
-        return withWarnings(out, warnings);
-      }
-      try {
-        const details = await graphGet(ctx.fetch, url(mediaId, { fields: PUBLISHED_FIELDS.join(",") }), token, detailsTimeout, "publish");
-        Object.assign(out, pick(details, PUBLISHED_FIELDS.filter((f) => f !== "id")));
-      } catch (e) {
-        out.note = `Published, but its details could not be read: ${messageOf(e)}. Do not publish again.`;
-      }
-      return withWarnings(out, warnings);
+      return withWarnings(await publishedResult(mediaId, containerId, token, budget), warnings);
     } finally {
       publishInFlight = false;
     }
@@ -691,6 +728,667 @@ export function createServer(ctx: ServerContext): McpServer {
         return withWarnings(Object.keys(limit).length ? limit : { note: "Meta returned no publishing limit data." }, warnings);
       } catch (e) {
         return errorResult(e, true);
+      }
+    }
+  );
+
+  // Reels. Meta processes a video for up to several minutes, longer than
+  // one call may last, so a Reel takes several calls:
+  // instagram_reel_create makes the container (and sends a local file's
+  // bytes to rupload.facebook.com), instagram_reel_upload continues an
+  // upload that did not finish, instagram_reel_status says where a
+  // container stands, and instagram_publish_reel publishes a FINISHED one,
+  // once. Each call ends within PUBLISH_BUDGET_MS of starting. Every
+  // container created is recorded (ReelRecords) before anything more is sent
+  // for it, so after a timeout or cancel the status tool can name it.
+  const reels = new ReelRecords(reelRecordsPath(ctx.tokenDir, ctx.slug), ctx.now);
+  const uploadsInFlight = new Set<string>();
+  let commentInFlight = false;
+  const CONTAINER_TTL_MS = 24 * 60 * 60 * 1000;
+
+  // The account id, looked up within the call's budget when the credentials
+  // file does not record it.
+  function lookupTimeout(budget: { requestTimeout(capMs: number): number | undefined }) {
+    return () => {
+      const t = budget.requestTimeout(ACCOUNT_LOOKUP_TIMEOUT_MS);
+      if (t === undefined) throw new Error("This call's time ran out while looking up the account, before anything was created or published.");
+      return t;
+    };
+  }
+
+  // Throws, saying which, unless `rec` is a record of a container this
+  // server created on account `accountId`. `outcome` ends the message.
+  function assertOwnRecord(containerId: string, rec: ReelRecord | undefined, accountId: string | undefined, outcome: string): ReelRecord {
+    if (!rec) {
+      throw new Error(
+        `Container ${containerId} has no record on this server: it was not created here with instagram_reel_create (or its record is over ${RECORD_RETAIN_DAYS} days old), so it cannot be confirmed to belong to this account. ${outcome}`
+      );
+    }
+    if (accountId !== undefined && rec.account_id !== accountId) {
+      throw new Error(
+        `Container ${containerId} belongs to another account: it was created on Instagram account id ${rec.account_id}, not the account this server now uses (id ${accountId}). ${outcome}`
+      );
+    }
+    return rec;
+  }
+
+  // Throws if a publish request was ever sent for this container.
+  function assertNotSentForPublish(rec: ReelRecord, outcome: string): void {
+    const p = rec.publish;
+    if (!p) return;
+    if (p.outcome === "published") {
+      throw new Error(`Container ${rec.container_id} was already published${p.media_id ? ` as media ${p.media_id}` : ""} (at ${p.sent_at}). ${outcome}`);
+    }
+    throw new Error(
+      `A publish request for container ${rec.container_id} was already sent (at ${p.sent_at}) and its outcome is unknown, so it may already be published. ` +
+        `This server never sends a second publish request for a container. Check instagram_reel_status or instagram_recent_media; if the Reel is not live, create a new one. ${outcome}`
+    );
+  }
+
+  // Meta's status_code for a container, shown as is when it is one of
+  // Meta's names, otherwise quoted and cut short.
+  async function containerStatus(containerId: string, token: string, timeoutMs: number): Promise<{ code?: string; shown: string; status?: string }> {
+    const body = await graphGet(ctx.fetch, url(containerId, { fields: "status_code,status" }), token, timeoutMs, "publish");
+    const code = typeof body?.status_code === "string" ? body.status_code : undefined;
+    const shown = code === undefined ? "none" : CONTAINER_STATUSES.has(code) ? code : JSON.stringify(code).slice(0, 80);
+    const status = typeof body?.status === "string" ? body.status.slice(0, 300) : undefined;
+    return { code, shown, status };
+  }
+
+  function statusMeaning(code: string | undefined, rec: ReelRecord | undefined): string {
+    switch (code) {
+      case "IN_PROGRESS":
+        if (rec?.source === "file" && rec.upload !== "complete") {
+          return "The upload from this server did not finish (or its reply was lost), so Meta may not have the whole video. Continue with instagram_reel_upload; if Meta already has it, the status turns FINISHED.";
+        }
+        return "Meta is still processing the video. Check again in about a minute (Meta suggests once a minute, for up to 5 minutes).";
+      case "FINISHED":
+        return rec?.publish
+          ? "Ready, but a publish request was already sent for it, so this server will not publish it again."
+          : "Ready to publish with instagram_publish_reel.";
+      case "PUBLISHED":
+        return `Published${rec?.publish?.media_id ? ` as media ${rec.publish.media_id}` : ""}. It cannot be published again.`;
+      case "ERROR":
+        return "Meta could not process the video (status holds Meta's error detail). It cannot be published; create a new Reel. Common causes: the format, size, duration, frame rate or aspect ratio is outside Meta's limits, or a video_url was not publicly reachable.";
+      case "EXPIRED":
+        return "It was not published within 24 hours of being created, so it can no longer be published. Create a new Reel.";
+      default:
+        return "Meta returned no recognized status.";
+    }
+  }
+
+  function failure(data: Record<string, unknown>, warnings: string[]) {
+    return { ...withWarnings(data, warnings), isError: true };
+  }
+
+  // Sends the file's bytes from `offset` to the end in one request to
+  // rupload.facebook.com, timed to what is left of the call and aborted by a
+  // cancel. The record is marked "incomplete" before sending and "complete"
+  // only on Meta's success reply, so it never claims more than Meta
+  // confirmed. Anything short of that returns the container id and how to
+  // continue.
+  async function uploadToContainer(rec: ReelRecord, offset: number, token: string, budget: CallBudget, signal: AbortSignal, warnings: string[]) {
+    const containerId = rec.container_id;
+    const path = rec.video_path!;
+    const size = rec.file_size!;
+    const incomplete = (reason: string, state: UploadState) =>
+      failure(
+        {
+          error:
+            `The upload to Reel container ${containerId} did not finish: ${reason.replace(/\.$/, "")}. The container exists and is not published; nothing is public. ` +
+            `Continue with instagram_reel_upload (container_id ${containerId}, the same video_path), or check instagram_reel_status. Meta expires the container 24 hours after it was created.`,
+          container_id: containerId,
+          upload: state,
+        },
+        warnings
+      );
+
+    if (signal.aborted) return incomplete("the call was canceled before the upload started", rec.upload ?? "not started");
+    const timeout = budget.requestTimeout(Number.POSITIVE_INFINITY, UPLOAD_TAIL_MS);
+    if (timeout === undefined) return incomplete("this call's time ran out before the upload could start", rec.upload ?? "not started");
+    let file: { size: number; mtimeMs: number };
+    let bytes: Buffer<ArrayBuffer>;
+    try {
+      file = statSync(path);
+      bytes = readFileSync(path);
+    } catch (e) {
+      throw new Error(
+        `video_path could not be read (${(e as NodeJS.ErrnoException)?.code ?? messageOf(e)}), so nothing was uploaded to container ${containerId}. The container is not published; nothing is public.`
+      );
+    }
+    if (file.size !== size || file.mtimeMs !== rec.file_mtime_ms || bytes.length !== size) {
+      throw new Error(
+        `The file at video_path changed after container ${containerId} was created (its size or modification time differs), so nothing was uploaded. Create a new Reel from the file as it is now.`
+      );
+    }
+    try {
+      reels.put({ ...rec, upload: "incomplete" });
+    } catch (e) {
+      throw new Error(`Could not update the record of container ${containerId} (${messageOf(e)}), so nothing was uploaded.`);
+    }
+    let reply: any;
+    try {
+      reply = await ruploadPost(ctx.fetch, ruploadUrl(ctx.apiVersion, containerId), bytes.subarray(offset), offset, size, token, timeout, signal);
+    } catch (e) {
+      const reason = e instanceof RequestCanceledError ? "the call was canceled during the upload" : messageOf(e);
+      return withExplain(incomplete(reason, "incomplete"), e);
+    }
+    if (reply?.success !== true) {
+      return incomplete(`Meta's reply did not confirm the upload (${JSON.stringify(reply).slice(0, 200)})`, "incomplete");
+    }
+    const out: Record<string, unknown> = { container_id: containerId, upload: "complete", bytes_sent: size - offset, file_size: size };
+    try {
+      reels.put({ ...rec, upload: "complete" });
+    } catch (e) {
+      warnings = [...warnings, `The upload finished, but its record could not be updated: ${messageOf(e)}`];
+    }
+    const statusTimeout = budget.requestTimeout(STATUS_TIMEOUT_MS);
+    if (statusTimeout !== undefined && !signal.aborted) {
+      try {
+        const s = await containerStatus(containerId, token, statusTimeout);
+        out.status_code = s.shown;
+      } catch (e) {
+        out.status_code = "not read";
+        out.status_note = `The status could not be read: ${messageOf(e)}`;
+      }
+    }
+    out.next = "Meta processes the video before it can be published. Check instagram_reel_status about once a minute until it is FINISHED, then call instagram_publish_reel.";
+    return withWarnings(out, warnings);
+  }
+
+  // Adds the save-token command to an upload failure caused by an expired
+  // or invalid token, as explain() does for other errors.
+  function withExplain<T extends { content: Array<{ type: "text"; text: string }> }>(res: T, e: unknown): T {
+    if (!(e instanceof InstagramApiError && e.code === 190)) return res;
+    const data = JSON.parse(res.content[0].text);
+    data.error = `${data.error}\nThen run: ${tokens.renewCommand()}`;
+    return { ...res, content: [{ type: "text" as const, text: redact(JSON.stringify(data, null, 2), tokens.knownSecrets()) }] };
+  }
+
+  const RUPLOAD_SHOWN = (containerId: string) => `https://${RUPLOAD_HOST}/ig-api-upload/${ctx.apiVersion}/${containerId}`;
+
+  function uploadRequest(path: string, size: number, offset: number, containerId: string) {
+    return {
+      step: "send the video bytes (once, in one request, never retried; the token goes in the Authorization header, shown here without it)",
+      method: "POST",
+      url: RUPLOAD_SHOWN(containerId),
+      headers: { authorization: "OAuth {token, not shown}", offset: String(offset), file_size: String(size), "content-type": "application/octet-stream" },
+      body: `${size - offset} bytes of ${path}, from byte ${offset}`,
+    };
+  }
+
+  const REEL_TIME =
+    `The call takes at most about ${PUBLISH_BUDGET_MS / 1000} s. `;
+
+  server.registerTool(
+    "instagram_reel_create",
+    {
+      description:
+        "Start a Reel: create a Reel container (media_type=REELS) from a local video file (video_path) or a public URL (video_url), with an optional caption and cover. Does not publish: " +
+        "Meta then processes the video for up to several minutes; check instagram_reel_status until it is FINISHED, then call instagram_publish_reel. " +
+        "With video_path the server sends the file's bytes to rupload.facebook.com in one request, within this call's time; if that does not finish (slow link, cancel, network error), the result names the container and the upload is continued with instagram_reel_upload. " +
+        "With video_url, cover_url: Meta fetches the URL itself; this server never does. " +
+        REEL_TIME +
+        "Every container is recorded on this server, so instagram_reel_status with no container_id lists them even when a result was lost. " +
+        `Reels: MP4 or MOV, at most 300 MB, 3 s to 15 min, 9:16 recommended. caption: at most ${PUBLISH_CAPTION_MAX} characters (UTF-16 code units), ${HASHTAG_MAX} hashtags and ${MENTION_MAX} @-mentions. ` +
+        "thumb_offset (ms) picks a frame as the cover; cover_url overrides it. share_to_feed: also show in the feed. Needs instagram_content_publish. " +
+        "Arguments other than those listed are refused. dry_run: true checks the inputs and returns the requests that would be sent, without sending any.",
+      inputSchema: strictArgs({
+        video_path: z.string().optional().describe("Absolute path to a local .mp4 or .mov file to upload"),
+        video_url: z.string().optional().describe("Public https URL of the video, which Meta fetches (instead of video_path)"),
+        caption: z.string().optional().describe(`Caption, at most ${PUBLISH_CAPTION_MAX} characters, ${HASHTAG_MAX} hashtags, ${MENTION_MAX} @-mentions`),
+        cover_url: z.string().optional().describe("Public https URL of a cover image for the Reel (overrides thumb_offset)"),
+        thumb_offset: z.number().int().min(0).max(THUMB_OFFSET_MAX_MS).optional().describe("Milliseconds into the video of the frame to use as the cover"),
+        share_to_feed: z.boolean().optional().describe("Whether the Reel can also appear in the feed"),
+        dry_run: z.boolean().optional().describe("Check inputs and show the requests without sending any (default false)"),
+      }),
+    },
+    async ({ video_path, video_url, caption, cover_url, thumb_offset, share_to_feed, dry_run }, extra) => {
+      const budget = new CallBudget(clock);
+      const signal = extra.signal;
+      try {
+        if ((video_path === undefined) === (video_url === undefined)) {
+          throw new Error(`Give exactly one of video_path (a local file this server uploads) or video_url (a public URL Meta fetches). ${NOTHING_SENT}`);
+        }
+        const file = video_path !== undefined ? validateVideoPath(video_path) : undefined;
+        if (video_url !== undefined) validatePublicUrl("video_url", video_url);
+        if (cover_url !== undefined) validatePublicUrl("cover_url", cover_url);
+        if (caption !== undefined) validateCaption(caption);
+        const params: Params = {
+          media_type: "REELS",
+          ...(file ? { upload_type: "resumable" } : { video_url }),
+          caption,
+          cover_url,
+          thumb_offset,
+          share_to_feed: share_to_feed === undefined ? undefined : String(share_to_feed),
+        };
+        const { creds, warnings } = tokens.get();
+        const token = creds.access_token;
+        const v = ctx.apiVersion;
+
+        if (dry_run === true) {
+          const accountId = creds.user_id ?? "{ig-user-id: looked up from the token when creating}";
+          return withWarnings(
+            {
+              dry_run: true,
+              nothing_sent: true,
+              ...(file ? { file: { path: file.path, size: file.size } } : {}),
+              requests: [
+                { step: "create the Reel container", method: "POST", path: `/${v}/${accountId}/media`, params: sentParams(params) },
+                ...(file ? [uploadRequest(file.path, file.size, 0, "{container-id}")] : []),
+                { step: "read the container's status once, if the call's time allows", method: "GET", path: `/${v}/{container-id}`, params: { fields: "status_code,status" } },
+              ],
+              then: "Check instagram_reel_status until the container is FINISHED, then call instagram_publish_reel.",
+            },
+            warnings
+          );
+        }
+
+        reels.all(); // The record file must be usable before a container is created.
+        if (signal.aborted) throw new Error(`The call was canceled before anything was sent, so nothing was created.`);
+        const id = await userId(token, creds.user_id, lookupTimeout(budget));
+        if (signal.aborted) throw new Error(`The call was canceled before the Reel container was created, so nothing was created.`);
+        const createTimeout = budget.requestTimeout(CREATE_TIMEOUT_MS);
+        if (createTimeout === undefined) throw new Error("This call's time ran out before the Reel container was created, so nothing was created.");
+
+        // A Meta error reply means no container was made. Any other failure
+        // leaves it unknown whether Meta made one; such a container has no
+        // id here, is never published by this server, and expires.
+        const unknownContainer =
+          "If Meta created a container anyway, its id is unknown here: it is not public, this server will never publish it, and Meta expires it after 24 hours.";
+        let created: any;
+        try {
+          created = await graphPost(ctx.fetch, url(`${id}/media`), params, token, createTimeout);
+        } catch (e) {
+          throw withMessage(
+            e,
+            e instanceof InstagramApiError
+              ? `Creating the Reel container failed, so nothing was created: ${messageOf(e)}`
+              : `Creating the Reel container failed: ${messageOf(e)}. ${unknownContainer}`
+          );
+        }
+        const containerId = idOf(created);
+        if (containerId === undefined || !/^\d+$/.test(containerId)) {
+          throw new Error(`Meta's response to creating the Reel container had no numeric container id, so nothing more was sent. ${unknownContainer}`);
+        }
+
+        const rec: ReelRecord = {
+          container_id: containerId,
+          account_id: id,
+          created_at: ctx.now().toISOString(),
+          source: file ? "file" : "url",
+          ...(file ? { video_path: file.path, file_size: file.size, file_mtime_ms: file.mtimeMs, upload: "not started" as const } : {}),
+        };
+        try {
+          reels.put(rec);
+        } catch (e) {
+          throw new Error(
+            `Reel container ${containerId} was created, but recording it failed (${messageOf(e)}), so nothing more was sent and this server will not publish it. It is not public, and Meta expires it after 24 hours.`
+          );
+        }
+
+        if (!file) {
+          const out: Record<string, unknown> = { container_id: containerId, source: "video_url" };
+          const statusTimeout = budget.requestTimeout(STATUS_TIMEOUT_MS);
+          if (statusTimeout !== undefined && !signal.aborted) {
+            try {
+              out.status_code = (await containerStatus(containerId, token, statusTimeout)).shown;
+            } catch (e) {
+              out.status_code = "not read";
+              out.status_note = `The status could not be read: ${messageOf(e)}`;
+            }
+          }
+          out.next = "Meta fetches and processes the video before it can be published. Check instagram_reel_status about once a minute until it is FINISHED, then call instagram_publish_reel.";
+          return withWarnings(out, warnings);
+        }
+
+        uploadsInFlight.add(containerId);
+        try {
+          return await uploadToContainer(rec, 0, token, budget, signal, warnings);
+        } finally {
+          uploadsInFlight.delete(containerId);
+        }
+      } catch (e) {
+        return errorResult(e);
+      }
+    }
+  );
+
+  server.registerTool(
+    "instagram_reel_upload",
+    {
+      description:
+        "Continue sending a local video to a Reel container created by instagram_reel_create whose upload did not finish. Takes the same video_path; the file must be unchanged. " +
+        "It first reads the container's status: FINISHED (the video arrived), PUBLISHED, ERROR or EXPIRED are reported and nothing is sent. Otherwise it sends the file from byte `offset` (default 0, the whole file) to the end in one request. " +
+        "Meta documents `offset` as the first byte being sent; it does not document, for Instagram containers, how to read how much of an interrupted upload it kept, so the default resends everything. " +
+        REEL_TIME +
+        "Refuses a container this server has no record of, one created on another account, or one created from a video_url. Never publishes. Arguments other than those listed are refused. dry_run: true checks the inputs and returns the requests that would be sent, without sending any.",
+      inputSchema: strictArgs({
+        container_id: z.string().regex(/^\d+$/, "container_id must be a numeric container id").describe("The Reel container id from instagram_reel_create"),
+        video_path: z.string().describe("Absolute path to the same local video file"),
+        offset: z.number().int().min(0).optional().describe("First byte to send (default 0, the whole file)"),
+        dry_run: z.boolean().optional().describe("Check inputs and show the requests without sending any (default false)"),
+      }),
+    },
+    async ({ container_id, video_path, offset, dry_run }, extra) => {
+      const budget = new CallBudget(clock);
+      const signal = extra.signal;
+      const from = offset ?? 0;
+      try {
+        const file = validateVideoPath(video_path);
+        const { creds, warnings } = tokens.get();
+        const token = creds.access_token;
+        const refused = NOTHING_SENT;
+        let rec = assertOwnRecord(container_id, reels.get(container_id), creds.user_id, refused);
+        if (rec.source !== "file") throw new Error(`Container ${container_id} was created from a video_url, so there is nothing to upload. ${refused}`);
+        if (rec.video_path !== file.path) {
+          throw new Error(`Container ${container_id} was created for a different file (${rec.video_path}), so this one was not uploaded to it. ${refused}`);
+        }
+        if (file.size !== rec.file_size || file.mtimeMs !== rec.file_mtime_ms) {
+          throw new Error(`The file at video_path changed after container ${container_id} was created (its size or modification time differs). Create a new Reel from the file as it is now. ${refused}`);
+        }
+        assertNotSentForPublish(rec, refused);
+        if (rec.upload === "complete") {
+          throw new Error(`The upload to container ${container_id} already finished; Meta confirmed it. Check instagram_reel_status. ${refused}`);
+        }
+        if (from >= file.size) throw new Error(`offset ${from} is not before the end of the file (${file.size} bytes). ${refused}`);
+
+        if (dry_run === true) {
+          return withWarnings(
+            {
+              dry_run: true,
+              nothing_sent: true,
+              ...(creds.user_id ? {} : { note: "The credentials file records no account id, so the container's account is checked when the call runs." }),
+              requests: [
+                { step: "read the container's status; send nothing unless it is IN_PROGRESS or has none", method: "GET", path: `/${ctx.apiVersion}/${container_id}`, params: { fields: "status_code,status" } },
+                uploadRequest(file.path, file.size, from, container_id),
+                { step: "read the container's status once, if the call's time allows", method: "GET", path: `/${ctx.apiVersion}/${container_id}`, params: { fields: "status_code,status" } },
+              ],
+            },
+            warnings
+          );
+        }
+
+        if (uploadsInFlight.has(container_id)) {
+          throw new Error(`Another upload to container ${container_id} is still running on this server. Wait for its result. ${refused}`);
+        }
+        uploadsInFlight.add(container_id);
+        try {
+          if (signal.aborted) throw new Error(`The call was canceled before anything was sent, so nothing was uploaded to container ${container_id}.`);
+          const id = await userId(token, creds.user_id, lookupTimeout(budget));
+          rec = assertOwnRecord(container_id, reels.get(container_id), id, "Nothing was uploaded.");
+          const statusTimeout = budget.requestTimeout(STATUS_TIMEOUT_MS);
+          if (statusTimeout === undefined) throw new Error(`This call's time ran out before container ${container_id}'s status was read, so nothing was uploaded.`);
+          let s;
+          try {
+            s = await containerStatus(container_id, token, statusTimeout);
+          } catch (e) {
+            throw withMessage(e, `Could not read the status of container ${container_id}, so nothing was uploaded: ${messageOf(e)}`);
+          }
+          if (s.code === "FINISHED") {
+            try {
+              reels.put({ ...rec, upload: "complete" });
+            } catch {
+              // The status read is the answer; the record only saves a later check.
+            }
+            throw new Error(`Container ${container_id} is already FINISHED: Meta has the whole video, so nothing was uploaded. Publish it with instagram_publish_reel.`);
+          }
+          if (s.code !== undefined && s.code !== "IN_PROGRESS") {
+            throw new Error(`Container ${container_id} has status ${s.shown}, so nothing was uploaded. ${statusMeaning(s.code, rec)}`);
+          }
+          return await uploadToContainer(rec, from, token, budget, signal, warnings);
+        } finally {
+          uploadsInFlight.delete(container_id);
+        }
+      } catch (e) {
+        return errorResult(e);
+      }
+    }
+  );
+
+  server.registerTool(
+    "instagram_reel_status",
+    {
+      description:
+        "Read-only. Where a Reel container stands: Meta's status_code (IN_PROGRESS, FINISHED, ERROR, EXPIRED, PUBLISHED), Meta's status detail, what it means and what to do next, plus this server's record of it (created when, from a file or URL, whether the upload finished, whether a publish was sent). " +
+        "Meta suggests checking about once a minute, for up to 5 minutes. With no container_id, lists the Reel containers this server created for the account in the last 7 days, from its records only (no request to Meta beyond looking up the account when the credentials file does not record it). " +
+        "Arguments other than those listed are refused.",
+      inputSchema: strictArgs({
+        container_id: z.string().regex(/^\d+$/, "container_id must be a numeric container id").optional().describe("The Reel container id; omit to list recorded containers"),
+      }),
+    },
+    async ({ container_id }) => {
+      try {
+        const { creds, warnings } = tokens.get();
+        const token = creds.access_token;
+        const id = await userId(token, creds.user_id);
+        const describe = (r: ReelRecord) => ({
+          container_id: r.container_id,
+          created_at: r.created_at,
+          expires_at: new Date(Date.parse(r.created_at) + CONTAINER_TTL_MS).toISOString(),
+          source: r.source === "file" ? "video_path" : "video_url",
+          ...(r.video_path ? { video_path: r.video_path, file_size: r.file_size } : {}),
+          ...(r.upload ? { upload: r.upload } : {}),
+          ...(r.publish ? { publish: r.publish } : {}),
+        });
+        if (container_id === undefined) {
+          const mine = reels.all().filter((r) => r.account_id === id);
+          return withWarnings({ account_id: id, count: mine.length, reels: mine.map(describe).reverse() }, warnings);
+        }
+        const rec = reels.get(container_id);
+        let s;
+        try {
+          s = await containerStatus(container_id, token, STATUS_TIMEOUT_MS);
+        } catch (e) {
+          throw withMessage(e, `Could not read the status of container ${container_id}: ${messageOf(e)}`);
+        }
+        const out: Record<string, unknown> = {
+          container_id,
+          status_code: s.shown,
+          ...(s.status !== undefined ? { status: s.status } : {}),
+          meaning: statusMeaning(s.code, rec),
+        };
+        if (rec) out.recorded = describe(rec);
+        if (!rec) {
+          out.note = "This server has no record of this container, so instagram_publish_reel will refuse it.";
+        } else if (rec.account_id !== id) {
+          out.note = `This container was created on Instagram account id ${rec.account_id}, not the account this server now uses (id ${id}), so instagram_publish_reel will refuse it.`;
+        }
+        return withWarnings(out, warnings);
+      } catch (e) {
+        return errorResult(e);
+      }
+    }
+  );
+
+  server.registerTool(
+    "instagram_publish_reel",
+    {
+      description:
+        "Publish a Reel container that Meta reports FINISHED. **Posts publicly**, and cannot be undone through this server (it has no delete tool). " +
+        "Refuses, saying which, a container this server did not create, one created on another account, one already published or already sent for publishing (even if that outcome is unknown), and one whose status is not FINISHED (IN_PROGRESS: check again in about a minute). " +
+        "Reads the status once, then sends one media_publish request; never retried, and never sent twice for one container, by this call or any later one. " +
+        `The call takes at most about ${PUBLISH_BUDGET_MS / 1000} s. A cancel before the publish request stops it with nothing published; after it, the request runs to its result. ` +
+        "If the result says the outcome is unknown, the Reel may be live: check instagram_reel_status or instagram_recent_media. Counts toward Meta's 100 posts per 24 hours. Needs instagram_content_publish. " +
+        "Arguments other than those listed are refused. dry_run: true checks the inputs and this server's record of the container, and returns the requests that would be sent, without sending any.",
+      inputSchema: strictArgs({
+        container_id: z.string().regex(/^\d+$/, "container_id must be a numeric container id").describe("The Reel container id from instagram_reel_create"),
+        dry_run: z.boolean().optional().describe("Check inputs and show the requests without sending any (default false)"),
+      }),
+    },
+    async ({ container_id, dry_run }, extra) => {
+      const budget = new PublishBudget(clock);
+      const signal = extra.signal;
+      try {
+        const { creds, warnings } = tokens.get();
+        const token = creds.access_token;
+        const notPublished = "Nothing was published.";
+        const rec0 = assertOwnRecord(container_id, reels.get(container_id), creds.user_id, notPublished);
+        assertNotSentForPublish(rec0, notPublished);
+        const v = ctx.apiVersion;
+
+        if (dry_run === true) {
+          const accountId = creds.user_id ?? "{ig-user-id: looked up from the token when publishing}";
+          return withWarnings(
+            {
+              dry_run: true,
+              nothing_sent: true,
+              ...(creds.user_id ? {} : { note: "The credentials file records no account id, so the container's account is checked when the call runs." }),
+              requests: [
+                { step: "read the container's status; publish only if FINISHED", method: "GET", path: `/${v}/${container_id}`, params: { fields: "status_code,status" } },
+                { step: "publish (once, never retried)", method: "POST", path: `/${v}/${accountId}/media_publish`, params: { creation_id: container_id } },
+                { step: "read the published Reel", method: "GET", path: `/${v}/{media-id}`, params: { fields: PUBLISHED_FIELDS.join(",") } },
+              ],
+            },
+            warnings
+          );
+        }
+
+        if (publishInFlight) {
+          throw new Error("Another publish call is still running on this server. Wait for its result, then check recent media before publishing again.");
+        }
+        publishInFlight = true;
+        try {
+          stopIfCanceled(signal, "before anything was sent");
+          const id = await userId(token, creds.user_id, lookupTimeout(budget));
+          assertOwnRecord(container_id, reels.get(container_id), id, notPublished);
+          stopIfCanceled(signal, "before the container's status was read");
+          const statusTimeout = budget.requestTimeout(STATUS_TIMEOUT_MS);
+          if (statusTimeout === undefined) throw new Error(`This call's time ran out before container ${container_id}'s status was read. ${notPublished}`);
+          let s;
+          try {
+            s = await containerStatus(container_id, token, statusTimeout);
+          } catch (e) {
+            throw withMessage(e, `Could not read the status of container ${container_id}, so it was not published: ${messageOf(e)}`);
+          }
+          switch (s.code) {
+            case "FINISHED":
+              break;
+            case "IN_PROGRESS":
+              throw new Error(`Container ${container_id} is not finished yet (status IN_PROGRESS), so it was not published. ${statusMeaning(s.code, reels.get(container_id))}`);
+            case "PUBLISHED":
+              throw new Error(`Container ${container_id} was already published (status PUBLISHED), so nothing was sent.`);
+            default:
+              throw new Error(`Container ${container_id} has status ${s.shown}, so it was not published. ${statusMeaning(s.code, undefined)}`);
+          }
+          stopIfCanceled(signal, { containerId: container_id, lastStatus: "FINISHED" });
+          if (!budget.canPublish()) {
+            throw new Error(`This call's time ran out before the publish request (last status FINISHED). ${notPublished} Call instagram_publish_reel again.`);
+          }
+
+          // Recorded before sending, so no later call can send a second one.
+          const rec = reels.get(container_id);
+          if (!rec) throw new Error(`The record of container ${container_id} disappeared, so it was not published.`);
+          assertNotSentForPublish(rec, notPublished);
+          const sentAt = ctx.now().toISOString();
+          try {
+            reels.put({ ...rec, publish: { sent_at: sentAt, outcome: "unknown" } });
+          } catch (e) {
+            throw new Error(`Could not record the publish of container ${container_id} before sending it (${messageOf(e)}), so it was not sent. ${notPublished}`);
+          }
+
+          let published: any;
+          try {
+            published = await graphPost(ctx.fetch, url(`${id}/media_publish`), { creation_id: container_id }, token, PUBLISH_POST_TIMEOUT_MS);
+          } catch (e) {
+            throw publishOutcomeUnknown("reel", container_id, `failed: ${messageOf(e)}`, e);
+          }
+          const mediaId = idOf(published);
+          if (mediaId === undefined) throw publishOutcomeUnknown("reel", container_id, "returned no media id");
+          const notes: string[] = [];
+          try {
+            reels.put({ ...rec, publish: { sent_at: sentAt, outcome: "published", media_id: mediaId } });
+          } catch (e) {
+            notes.push(`Published, but the record could not be updated: ${messageOf(e)}. It still blocks a second publish of this container.`);
+          }
+          return withWarnings({ ...(await publishedResult(mediaId, container_id, token, budget)), ...(notes.length ? { notes } : {}) }, warnings);
+        } finally {
+          publishInFlight = false;
+        }
+      } catch (e) {
+        return errorResult(e);
+      }
+    }
+  );
+
+  server.registerTool(
+    "instagram_post_comment",
+    {
+      description:
+        "Post one comment, as the account, on one of the account's own posts or Reels (for example a first comment). **Posts publicly**; this server cannot delete it. " +
+        "First reads the media's owner and refuses media that is not this account's, or whose owner Meta does not return. Sends one comment request; never retried. If the outcome is unknown, check the post's comments before trying again. " +
+        `message: at most ${COMMENT_MAX} characters. ` +
+        `The call takes at most about ${PUBLISH_BUDGET_MS / 1000} s. Needs instagram_manage_comments. ` +
+        "Arguments other than those listed are refused. dry_run: true checks the inputs and returns the requests that would be sent, without sending any.",
+      inputSchema: strictArgs({
+        media_id: z.string().regex(/^\d+$/, "media_id must be a numeric Instagram media id").describe("The published post's or Reel's media id"),
+        message: z.string().describe(`The comment text, at most ${COMMENT_MAX} characters`),
+        dry_run: z.boolean().optional().describe("Check inputs and show the requests without sending any (default false)"),
+      }),
+    },
+    async ({ media_id, message, dry_run }, extra) => {
+      const budget = new CallBudget(clock);
+      const signal = extra.signal;
+      try {
+        if (message.trim() === "") throw new Error(`message is empty. ${NOTHING_SENT}`);
+        assertEncodable("message", message);
+        if (textLength(message) > COMMENT_MAX) {
+          throw new Error(`message is ${textLength(message)} characters (UTF-16 code units; an emoji counts as 2); the limit is ${COMMENT_MAX}. ${NOTHING_SENT}`);
+        }
+        const { creds, warnings } = tokens.get();
+        const token = creds.access_token;
+        const v = ctx.apiVersion;
+        if (dry_run === true) {
+          return withWarnings(
+            {
+              dry_run: true,
+              nothing_sent: true,
+              requests: [
+                { step: "read the media's owner; comment only if it is this account", method: "GET", path: `/${v}/${media_id}`, params: { fields: "owner" } },
+                { step: "post the comment (once, never retried)", method: "POST", path: `/${v}/${media_id}/comments`, params: { message } },
+              ],
+            },
+            warnings
+          );
+        }
+        if (commentInFlight) throw new Error(`Another comment call is still running on this server. Wait for its result. ${NOTHING_SENT}`);
+        commentInFlight = true;
+        try {
+          if (signal.aborted) throw new Error("The call was canceled before anything was sent, so nothing was posted.");
+          const id = await userId(token, creds.user_id, lookupTimeout(budget));
+          const ownerTimeout = budget.requestTimeout(STATUS_TIMEOUT_MS);
+          if (ownerTimeout === undefined) throw new Error("This call's time ran out before the media's owner was read, so nothing was posted.");
+          let media: any;
+          try {
+            media = await graphGet(ctx.fetch, url(media_id, { fields: "owner" }), token, ownerTimeout, "comment");
+          } catch (e) {
+            throw withMessage(e, `Could not read the owner of media ${media_id}, so nothing was posted: ${messageOf(e)}`);
+          }
+          const ownerId = media?.owner?.id !== undefined && media?.owner?.id !== null ? String(media.owner.id) : undefined;
+          if (ownerId === undefined) throw new Error(`Meta did not return the owner of media ${media_id}, so it could not be checked that it belongs to this account (id ${id}). Nothing was posted.`);
+          if (ownerId !== id) throw new Error(`Media ${media_id} belongs to Instagram account id ${ownerId}, not the account this server uses (id ${id}). Nothing was posted.`);
+          if (signal.aborted) throw new Error("The call was canceled before the comment was sent, so nothing was posted.");
+          const postTimeout = budget.requestTimeout(PUBLISH_POST_TIMEOUT_MS);
+          if (postTimeout === undefined) throw new Error("This call's time ran out before the comment was sent, so nothing was posted.");
+          let posted: any;
+          try {
+            posted = await graphPostComment(ctx.fetch, url(`${media_id}/comments`), message, token, postTimeout);
+          } catch (e) {
+            throw withMessage(
+              e,
+              `Comment outcome unknown: the comment request on media ${media_id} failed: ${messageOf(e)}. It may or may not have been posted. Check the post's comments before trying again; this server never retries a comment.`
+            );
+          }
+          const commentId = idOf(posted);
+          if (commentId === undefined) {
+            throw new Error(`Comment outcome unknown: the comment request on media ${media_id} returned no comment id. It may or may not have been posted. Check the post's comments before trying again.`);
+          }
+          return withWarnings({ commented: true, comment_id: commentId, media_id }, warnings);
+        } finally {
+          commentInFlight = false;
+        }
+      } catch (e) {
+        return errorResult(e);
       }
     }
   );
