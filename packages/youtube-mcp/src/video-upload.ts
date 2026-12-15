@@ -1,7 +1,7 @@
-import { randomUUID } from "node:crypto";
-import { accessSync, constants, openSync, closeSync, realpathSync, statSync } from "node:fs";
+import { createHash, randomUUID } from "node:crypto";
+import { accessSync, constants, openSync, closeSync, readSync, realpathSync, statSync } from "node:fs";
 import { open } from "node:fs/promises";
-import { extname, isAbsolute } from "node:path";
+import { basename, dirname, extname, isAbsolute, join, resolve } from "node:path";
 import {
   API_BASE,
   apiError,
@@ -14,7 +14,7 @@ import {
 } from "./http.js";
 import { MAX_DESCRIPTION_LENGTH } from "./video-snippet.js";
 import { MAX_TITLE_LENGTH, PRIVACY_STATUSES, PrivacyStatus } from "./video-metadata.js";
-import { RequestedVideo, StoredVideo, UploadRecord, UploadStore } from "./upload-state.js";
+import { CLAIMED_ELSEWHERE, claimIsLive, RequestedVideo, StoredVideo, UploadRecord, UploadStore } from "./upload-state.js";
 
 // Limits from the videos resource and videos.insert reference.
 export const MAX_VIDEO_BYTES = 256 * 1024 ** 3;
@@ -28,8 +28,8 @@ export const MAX_CHUNK_MIB = 64;
 
 // A scheduled publish time must still be in the future when the upload
 // finishes, or YouTube publishes the video at once. Requiring this much lead
-// at the start leaves room for an upload spread over several calls; a
-// continuing call also refuses to send more once publishAt has passed.
+// at the start leaves room for an upload spread over several calls; no
+// chunk is sent that could still be in flight at publishAt.
 export const PUBLISH_AT_MIN_LEAD_MS = 10 * 60_000;
 
 // Time limits for one tool call. MCP clients commonly give up on a request
@@ -130,6 +130,43 @@ export interface VideoFile {
   sizeBytes: number;
   mtimeMs: number;
   mimeType: string;
+  fingerprint: string;
+}
+
+// The upload a continue or abandon call names, and the file at that path
+// when it can still be read.
+export interface Located {
+  record: UploadRecord;
+  file?: VideoFile;
+  fileProblem?: string;
+}
+
+// Bytes read from each end of the file for its fingerprint: enough to tell
+// different videos apart, cheap for any size.
+export const FINGERPRINT_SLICE_BYTES = 1024 * 1024;
+
+function readFully(fd: number, buf: Buffer, position: number): void {
+  let off = 0;
+  while (off < buf.length) {
+    const n = readSync(fd, buf, off, buf.length - off, position + off);
+    if (n === 0) throw new Error("the file ended early");
+    off += n;
+  }
+}
+
+// Size plus a SHA-256 of the first and last FINGERPRINT_SLICE_BYTES.
+export function fileFingerprint(path: string, size: number): string {
+  const fd = openSync(path, "r");
+  try {
+    const n = Math.min(size, FINGERPRINT_SLICE_BYTES);
+    const head = Buffer.alloc(n);
+    const tail = Buffer.alloc(n);
+    readFully(fd, head, 0);
+    readFully(fd, tail, size - n);
+    return `${size}:${createHash("sha256").update(head).update(tail).digest("hex")}`;
+  } finally {
+    closeSync(fd);
+  }
 }
 
 const VIDEO_MIME_BY_EXT: Record<string, string> = {
@@ -176,8 +213,14 @@ export function checkVideoFile(filePath: string): VideoFile {
   if (st.size > MAX_VIDEO_BYTES) {
     throw new Error(`Video file is ${st.size} bytes; videos.insert accepts at most ${MAX_VIDEO_BYTES} bytes (256 GiB). ${NOTHING_SENT}`);
   }
+  let fingerprint: string;
+  try {
+    fingerprint = fileFingerprint(realPath, st.size);
+  } catch {
+    throw new Error(`Video file could not be read: ${filePath}. ${NOTHING_SENT}`);
+  }
   const mimeType = VIDEO_MIME_BY_EXT[extname(realPath).toLowerCase()] ?? "application/octet-stream";
-  return { realPath, sizeBytes: st.size, mtimeMs: st.mtimeMs, mimeType };
+  return { realPath, sizeBytes: st.size, mtimeMs: st.mtimeMs, mimeType, fingerprint };
 }
 
 const ISO_DATE_TIME_RE =
@@ -321,6 +364,16 @@ export function receivedFromRange(range: string | null): number | undefined {
 
 const TRANSIENT_STATUSES = new Set([500, 502, 503, 504]);
 
+// Why a chunk with `timeoutMs` to run must not start now: it could still be
+// in flight at the requested publishAt, and an upload finishing after that
+// time publishes the video at once. Undefined when it may start.
+export function publishAtBlocks(record: UploadRecord, nowMs: number, timeoutMs: number | undefined): string | undefined {
+  const at = record.requested.publishAt;
+  if (at === undefined) return undefined;
+  if (timeoutMs !== undefined && nowMs + timeoutMs < Date.parse(at)) return undefined;
+  return `The scheduled publishAt (${at}) could pass before the next chunk finished, and finishing after it would publish the video at once`;
+}
+
 export interface UploaderDeps {
   fetch: FetchLike;
   // Returns a current OAuth access token (refreshing it if needed).
@@ -355,30 +408,41 @@ function progress(n: number, total: number): string {
  */
 export class VideoUploader {
   private inFlight = false;
+  // Identifies this server process in the claims it writes on records.
+  private readonly owner = `${process.pid}-${randomUUID()}`;
 
   constructor(private readonly deps: UploaderDeps) {}
 
+  // The most recent record for `file`, by path or by content.
+  private static priorFor(uploads: UploadRecord[], file: VideoFile): UploadRecord | undefined {
+    const matches = uploads.filter((r) => r.filePath === file.realPath || r.fingerprint === file.fingerprint);
+    return matches[matches.length - 1];
+  }
+
   // The refusal or go-ahead for starting a new upload of `file`, based on
-  // what is recorded for it. Network-free; used by dry runs too.
-  checkCanStart(file: VideoFile, uploadAgain: boolean): void {
-    const prior = this.deps.store.latestFor(file.realPath);
+  // what is recorded for it or for a file with the same content.
+  // Network-free; used by dry runs too.
+  checkCanStart(file: VideoFile, uploadAgain: boolean, uploads: UploadRecord[] = this.deps.store.load()): void {
+    const prior = VideoUploader.priorFor(uploads, file);
     if (!prior) return;
+    if (claimIsLive(prior, this.owner, this.deps.now().getTime())) throw new Error(CLAIMED_ELSEWHERE);
+    const which = `the upload recorded for ${prior.filePath}, started ${prior.startedAt}`;
     if (prior.state === "in_progress") {
       throw new Error(
-        `An upload of this file is already in progress (${progress(prior.bytesConfirmed, prior.sizeBytes)} confirmed, started ${prior.startedAt}). ` +
+        `An upload of this file is already in progress (${which}; ${progress(prior.bytesConfirmed, prior.sizeBytes)} confirmed). ` +
           `${NEXT_CONTINUE} Or call youtube_video_upload_abandon to drop it. ${NOTHING_SENT}`
       );
     }
     if (uploadAgain) return;
     if (prior.state === "completed") {
       throw new Error(
-        `This file was already uploaded as video ${prior.video?.videoId} (${prior.updatedAt}). ` +
+        `This file was already uploaded as video ${prior.video?.videoId} (${which}). ` +
           `To create a second video from it on purpose, call again with upload_again: true. ${NOTHING_SENT}`
       );
     }
     if (prior.state === "expired" && prior.finalBytesSent) {
       throw new Error(
-        `An earlier upload of this file sent its last bytes but its session expired before Google's answer was read, so a video may exist. ` +
+        `An earlier upload of this file (${which}) sent its last bytes but its session expired before Google's answer was read, so a video may exist. ` +
           `Check the channel's uploads; to upload again anyway, call again with upload_again: true. ${NOTHING_SENT}`
       );
     }
@@ -389,6 +453,14 @@ export class VideoUploader {
       throw new Error("Another upload call is still running on this server. Wait for its result, then call again.");
     }
     this.inFlight = true;
+  }
+
+  private release(uploadId: string): void {
+    try {
+      this.deps.store.release(uploadId, this.owner);
+    } catch {
+      // A claim that cannot be released lapses after CLAIM_STALE_MS.
+    }
   }
 
   private token(budget: UploadBudget): Promise<string> {
@@ -404,42 +476,49 @@ export class VideoUploader {
     budget: UploadBudget
   ): Promise<Record<string, unknown>> {
     this.lock();
-    try {
-      // Re-checked under the lock: another call may have started one since.
-      this.checkCanStart(file, uploadAgain);
-      if (signal.aborted) throw new Error(`The call was canceled before anything was sent. No video was created.`);
-      const req = buildSessionStart(input, file, publishAt);
-      const requested: RequestedVideo = {
+    let inserted = false;
+    const nowIso = this.deps.now().toISOString();
+    const record: UploadRecord = {
+      uploadId: randomUUID(),
+      filePath: file.realPath,
+      fingerprint: file.fingerprint,
+      sizeBytes: file.sizeBytes,
+      mtimeMs: file.mtimeMs,
+      mimeType: file.mimeType,
+      chunkBytes: chunkBytesFor(input),
+      requested: {
         title: input.title,
         privacyStatus: input.privacyStatus,
         ...(publishAt !== undefined ? { publishAt } : {}),
         ...(input.categoryId !== undefined ? { categoryId: input.categoryId } : {}),
         selfDeclaredMadeForKids: input.selfDeclaredMadeForKids,
         ...(input.notifySubscribers !== undefined ? { notifySubscribers: input.notifySubscribers } : {}),
-      };
-      const nowIso = this.deps.now().toISOString();
-      const record: UploadRecord = {
-        uploadId: randomUUID(),
-        filePath: file.realPath,
-        sizeBytes: file.sizeBytes,
-        mtimeMs: file.mtimeMs,
-        mimeType: file.mimeType,
-        chunkBytes: chunkBytesFor(input),
-        requested,
-        state: "starting",
-        bytesConfirmed: 0,
-        offsetKnown: true,
-        finalBytesSent: false,
-        startedAt: nowIso,
-        updatedAt: nowIso,
-      };
-      // Recorded before the request, so a cut-off call still leaves a trace.
-      this.deps.store.put(record);
+      },
+      state: "starting",
+      bytesConfirmed: 0,
+      offsetKnown: true,
+      finalBytesSent: false,
+      claim: { owner: this.owner, at: nowIso },
+      startedAt: nowIso,
+      updatedAt: nowIso,
+    };
+    try {
+      if (signal.aborted) throw new Error(`The call was canceled before anything was sent. No video was created.`);
+      const req = buildSessionStart(input, file, publishAt);
+      // Recorded before the request, so a cut-off call still leaves a trace;
+      // re-checked in the same locked step, since another call or process
+      // may have started this file since the first check.
+      this.deps.store.insert(record, (uploads) => this.checkCanStart(file, uploadAgain, uploads));
+      inserted = true;
 
       const notStarted = (why: string): Error => {
         record.state = "failed";
         record.detail = `session not started: ${why}`;
-        this.deps.store.put(record);
+        try {
+          this.deps.store.put(record);
+        } catch {
+          // Left as "starting", which also means no video bytes were sent.
+        }
         return new Error(`The upload session was not started (${why}). No video bytes were sent and no video was created; calling again is safe.`);
       };
 
@@ -477,19 +556,98 @@ export class VideoUploader {
       this.deps.secrets.add(location);
       record.sessionUri = location;
       record.state = "in_progress";
-      this.deps.store.put(record);
+      try {
+        this.deps.store.put(record);
+      } catch (e) {
+        throw notStarted(`the session could not be recorded: ${e instanceof Error ? e.message : String(e)}`);
+      }
 
       return await this.pump(record, token, signal, budget, true);
     } finally {
+      if (inserted) this.release(record.uploadId);
       this.inFlight = false;
     }
   }
 
-  // Looks up the in-progress or most recent upload of a file. Network-free.
-  recordFor(file: VideoFile): UploadRecord {
-    const record = this.deps.store.latestFor(file.realPath);
-    if (!record) throw new Error(`No upload of this file is recorded on this server. ${NOTHING_SENT}`);
-    return record;
+  // Finds the upload a continue or abandon call names, before looking at
+  // the file: by the file's real path, then by its content (a moved file),
+  // then by the path as given (a file that is gone). Network-free.
+  find(filePath: string): Located {
+    if (!isAbsolute(filePath)) throw new Error(`Video path must be absolute: ${filePath}. ${NOTHING_SENT}`);
+    let file: VideoFile | undefined;
+    let fileProblem: string | undefined;
+    try {
+      file = checkVideoFile(filePath);
+    } catch (e) {
+      fileProblem = (e instanceof Error ? e.message : String(e)).replace(` ${NOTHING_SENT}`, "");
+    }
+    const uploads = this.deps.store.load();
+    const latest = (match: (r: UploadRecord) => boolean): UploadRecord | undefined => uploads.filter(match).at(-1);
+    const given = new Set([resolve(filePath)]);
+    try {
+      // The recorded path has symlinks resolved; a missing file's directory may still resolve.
+      given.add(join(realpathSync(dirname(filePath)), basename(filePath)));
+    } catch {
+      // The directory is gone too.
+    }
+    const record =
+      (file && (latest((r) => r.filePath === file.realPath) ?? latest((r) => r.fingerprint === file.fingerprint))) ??
+      latest((r) => given.has(r.filePath));
+    if (!record) {
+      throw new Error(`${fileProblem ? `${fileProblem}. ` : ""}No upload of this file is recorded on this server. ${NOTHING_SENT}`);
+    }
+    return { record, file, fileProblem };
+  }
+
+  // Whether a continue call may send the rest of the file, or only ask
+  // Google how far the upload got. Throws the refusal the real call gives.
+  plan(found: Located): { sendBytes: true } | { sendBytes: false; because: string } {
+    const { record, file, fileProblem } = found;
+    const unchanged =
+      file !== undefined &&
+      file.sizeBytes === record.sizeBytes &&
+      file.mtimeMs === record.mtimeMs &&
+      file.fingerprint === record.fingerprint;
+    if (unchanged) return { sendBytes: true };
+    const why = file
+      ? "The file has changed since this upload began (size, modification time or content differs)"
+      : `The file can no longer be read at this path (${fileProblem})`;
+    // Once the last bytes were sent the video may exist whatever became of
+    // the file; only Google's answer is needed.
+    if (record.finalBytesSent) return { sendBytes: false, because: why };
+    throw new Error(
+      `${why}, so its remaining bytes would not match what was sent. Call youtube_video_upload_abandon, then start again. ${NOTHING_SENT}`
+    );
+  }
+
+  // What a continue call would do now, without doing it.
+  dryContinue(filePath: string, budget: UploadBudget): Record<string, unknown> {
+    const found = this.find(filePath);
+    const { record } = found;
+    const recorded = VideoUploader.settledResult(record) ?? {
+      state: record.state,
+      videoCreated: record.finalBytesSent ? "unknown" : false,
+      bytesConfirmed: record.bytesConfirmed,
+      totalBytes: record.sizeBytes,
+      confirmedCountIsCurrent: record.offsetKnown,
+    };
+    const base = { dry_run: true, nothing_sent: true, recorded };
+    if (record.state !== "in_progress") return { ...base, would: `send nothing: this upload is ${record.state}` };
+    if (claimIsLive(record, this.owner, this.deps.now().getTime())) throw new Error(CLAIMED_ELSEWHERE);
+    const plan = this.plan(found);
+    const query = { step: "ask Google how many bytes it holds", method: "PUT", headers: { "Content-Range": `bytes */${record.sizeBytes}` } };
+    const queries = record.offsetKnown ? [] : [query];
+    const noBytes = record.offsetKnown ? "send no video bytes" : "only ask Google how far the upload got, sending no video bytes";
+    if (!plan.sendBytes) return { ...base, would: noBytes, because: plan.because, would_send: queries };
+    const blocked = publishAtBlocks(record, this.deps.now().getTime(), budget.chunkTimeout(undefined));
+    if (blocked) return { ...base, would: noBytes, because: blocked, would_send: queries };
+    return {
+      ...base,
+      would: record.finalBytesSent
+        ? "ask Google whether the upload completed (its last bytes were already sent), and send the rest only if Google holds less than the whole file"
+        : "send the rest of the file from the byte Google holds, while the call's time allows",
+      would_send: [...queries, { step: "send the remaining bytes in chunks", method: "PUT", chunkBytes: record.chunkBytes }],
+    };
   }
 
   // The result for a record whose state needs no request to report.
@@ -520,40 +678,42 @@ export class VideoUploader {
     }
   }
 
-  async continueUpload(file: VideoFile, signal: AbortSignal, budget: UploadBudget): Promise<Record<string, unknown>> {
+  async continueUpload(filePath: string, signal: AbortSignal, budget: UploadBudget): Promise<Record<string, unknown>> {
     this.lock();
+    let claimed: string | undefined;
     try {
-      const record = this.recordFor(file);
-      const settled = VideoUploader.settledResult(record);
+      const found = this.find(filePath);
+      const settled = VideoUploader.settledResult(found.record);
       if (settled) return settled;
-      if (file.sizeBytes !== record.sizeBytes || file.mtimeMs !== record.mtimeMs) {
-        throw new Error(
-          `The file has changed since this upload began (size or modification time differs), so its remaining bytes would not match what was sent. ` +
-            `Call youtube_video_upload_abandon, then start again. ${NOTHING_SENT}`
-        );
-      }
-      // Once publishAt has passed, finishing the upload would publish the
-      // video at once; only Google's view of the upload is read then.
-      const publishAt = record.requested.publishAt;
-      const sendBytes = publishAt === undefined || Date.parse(publishAt) > this.deps.now().getTime();
+      found.record = this.deps.store.claim(found.record.uploadId, this.owner);
+      claimed = found.record.uploadId;
+      const record = found.record;
+      const nowSettled = VideoUploader.settledResult(record);
+      if (nowSettled) return nowSettled;
+      const plan = this.plan(found);
       const token = await this.token(budget);
-      if (!sendBytes) record.offsetKnown = false;
-      const out = await this.pump(record, token, signal, budget, sendBytes);
-      if (!sendBytes && out.state === "in_progress") {
-        out.error =
-          `The scheduled publishAt (${publishAt}) has passed, so the rest of the file was not sent: finishing now would publish the video at once. ` +
-          "Call youtube_video_upload_abandon, then start again with a new publishAt.";
+      if (!plan.sendBytes) record.offsetKnown = false;
+      // A moved file is read from where it is now.
+      const out = await this.pump(record, token, signal, budget, plan.sendBytes, found.file?.realPath);
+      if (!plan.sendBytes && out.state === "in_progress") {
+        out.error = `${plan.because}, so the rest of the file was not sent. Call youtube_video_upload_abandon, then start again.`;
       }
       return out;
     } finally {
+      if (claimed) this.release(claimed);
       this.inFlight = false;
     }
   }
 
-  async abandon(file: VideoFile, signal: AbortSignal, budget: UploadBudget): Promise<Record<string, unknown>> {
+  async abandon(filePath: string, signal: AbortSignal, budget: UploadBudget): Promise<Record<string, unknown>> {
     this.lock();
+    let claimed: string | undefined;
     try {
-      const record = this.recordFor(file);
+      let record = this.find(filePath).record;
+      if (record.state === "in_progress" || record.state === "starting") {
+        record = this.deps.store.claim(record.uploadId, this.owner);
+        claimed = record.uploadId;
+      }
       if (record.state === "completed") {
         throw new Error(`This upload completed as video ${record.video?.videoId}; there is nothing to abandon. ${NOTHING_SENT}`);
       }
@@ -587,6 +747,7 @@ export class VideoUploader {
         note: "The upload never completed, so no video was created. Its session is left to expire at Google; this server will not send to it again. A new youtube_video_upload call may start the file again.",
       };
     } finally {
+      if (claimed) this.release(claimed);
       this.inFlight = false;
     }
   }
@@ -601,7 +762,8 @@ export class VideoUploader {
     token: string,
     signal: AbortSignal,
     budget: UploadBudget,
-    sendBytes: boolean
+    sendBytes: boolean,
+    readPath: string = record.filePath
   ): Promise<Record<string, unknown>> {
     const uri = record.sessionUri;
     if (!uri) throw new Error("This upload has no session recorded. Abandon it and start again.");
@@ -613,138 +775,174 @@ export class VideoUploader {
 
     const stop = (why: string): Record<string, unknown> => inProgressResult(record, why, lastError);
 
-    for (;;) {
-      if (signal.aborted) return stop("the call was canceled");
-      if (!sendBytes && record.offsetKnown) return stop("only Google's status was read");
+    // Anything thrown below (reading the file, writing the state file) still
+    // ends in a result that says whether a video exists and what to do next.
+    try {
+      for (;;) {
+        if (signal.aborted) return stop("the call was canceled");
+        if (!sendBytes && record.offsetKnown) return stop("only Google's status was read");
 
-      let res: HttpResponseLike;
-      let sentFinal = false;
-      let sentBytes = 0;
-      const started = this.deps.clock();
-      try {
-        if (!record.offsetKnown) {
-          const t = budget.requestTimeout(STATUS_QUERY_TIMEOUT_MS);
-          if (t === undefined) return stop("this call's time ran out");
-          res = await send(
-            this.deps.fetch,
-            uri,
-            { method: "PUT", headers: { ...auth, "Content-Length": "0", "Content-Range": `bytes */${record.sizeBytes}` } },
-            t,
-            signal
-          );
-        } else {
-          const start = record.bytesConfirmed;
-          const end = Math.min(start + record.chunkBytes, record.sizeBytes);
-          const expected = msPerByte === undefined ? undefined : msPerByte * (end - start);
-          const t = budget.chunkTimeout(expected);
-          if (t === undefined) return stop("this call's time ran out");
-          const chunk = await readRange(record.filePath, start, end);
-          sentFinal = end === record.sizeBytes;
-          sentBytes = end - start;
-          record.offsetKnown = false;
-          if (sentFinal) record.finalBytesSent = true;
-          this.deps.store.put(record);
-          res = await send(
-            this.deps.fetch,
-            uri,
-            {
-              method: "PUT",
-              headers: { ...auth, "Content-Type": record.mimeType, "Content-Range": `bytes ${start}-${end - 1}/${record.sizeBytes}` },
-              body: chunk,
-            },
-            t,
-            signal
-          );
+        let res: HttpResponseLike;
+        let sentFinal = false;
+        let sentBytes = 0;
+        const started = this.deps.clock();
+        try {
+          if (!record.offsetKnown) {
+            const t = budget.requestTimeout(STATUS_QUERY_TIMEOUT_MS);
+            if (t === undefined) return stop("this call's time ran out");
+            res = await send(
+              this.deps.fetch,
+              uri,
+              { method: "PUT", headers: { ...auth, "Content-Length": "0", "Content-Range": `bytes */${record.sizeBytes}` } },
+              t,
+              signal
+            );
+          } else {
+            const start = record.bytesConfirmed;
+            const end = Math.min(start + record.chunkBytes, record.sizeBytes);
+            const expected = msPerByte === undefined ? undefined : msPerByte * (end - start);
+            const t = budget.chunkTimeout(expected);
+            if (t === undefined) return stop("this call's time ran out");
+            const blocked = publishAtBlocks(record, this.deps.now().getTime(), t);
+            if (blocked) {
+              return { ...stop("the next chunk could still be in flight at publishAt"), error: `${blocked}, so it was not sent. Call youtube_video_upload_abandon, then start again with a later publishAt.` };
+            }
+            const chunk = await readRange(readPath, start, end);
+            sentFinal = end === record.sizeBytes;
+            sentBytes = end - start;
+            record.offsetKnown = false;
+            if (sentFinal) record.finalBytesSent = true;
+            this.deps.store.put(record);
+            res = await send(
+              this.deps.fetch,
+              uri,
+              {
+                method: "PUT",
+                headers: { ...auth, "Content-Type": record.mimeType, "Content-Range": `bytes ${start}-${end - 1}/${record.sizeBytes}` },
+                body: chunk,
+              },
+              t,
+              signal
+            );
+          }
+        } catch (e) {
+          if (e instanceof NoResponseError) {
+            record.offsetKnown = false;
+            this.deps.store.put(record);
+            if (e.kind === "canceled") return stop("the call was canceled");
+            lastError = e.message;
+            failures++;
+            if (failures >= MAX_TRANSIENT_FAILURES) return stop(`${failures} requests in a row got no response`);
+            if (budget.canWait(RETRY_WAIT_MS)) await this.deps.sleep(RETRY_WAIT_MS);
+            continue;
+          }
+          throw e;
         }
-      } catch (e) {
-        if (e instanceof NoResponseError) {
+
+        if (res.status === 200 || res.status === 201) {
+          let body: any;
+          try {
+            body = await readJson(res);
+          } catch (e) {
+            // The status line proves the upload completed; a status query on
+            // the session repeats the video's details, so the session is kept.
+            record.finalBytesSent = true;
+            record.offsetKnown = false;
+            try {
+              this.deps.store.put(record);
+            } catch {
+              // The record on disk already shows the last bytes sent or the offset unknown.
+            }
+            return {
+              state: "completed",
+              videoCreated: true,
+              note: `Google confirmed the upload (HTTP ${res.status}), but its response could not be read (${e instanceof Error ? e.message : String(e)}), so the video's id and stored settings are not known yet.`,
+              next: "Call youtube_video_upload_continue with the same filePath to read them from Google. Do not upload the file again.",
+            };
+          }
+          const id = typeof body?.id === "string" ? body.id : undefined;
+          record.state = "completed";
+          delete record.sessionUri;
+          record.finalBytesSent = false;
+          record.offsetKnown = true;
+          record.bytesConfirmed = record.sizeBytes;
+          record.video = {
+            videoId: id ?? "",
+            privacyStatus: body?.status?.privacyStatus,
+            uploadStatus: body?.status?.uploadStatus,
+            publishAt: body?.status?.publishAt,
+            title: body?.snippet?.title,
+          };
+          try {
+            this.deps.store.put(record);
+          } catch (e) {
+            // The record on disk still has the session, so a continue call
+            // finds the video with a status query.
+            return { ...completedResult(record), recordNotSaved: e instanceof Error ? e.message : String(e) };
+          }
+          return completedResult(record);
+        }
+
+        if (res.status === 308) {
+          const held = receivedFromRange(res.headers.get("range"));
+          if (held === undefined || held > record.sizeBytes) {
+            lastError = "Google's progress report could not be read";
+            return stop("Google's progress report could not be read");
+          }
+          if (sentBytes > 0) {
+            msPerByte = (this.deps.clock() - started) / sentBytes;
+          }
+          record.bytesConfirmed = held;
+          record.offsetKnown = true;
+          // Google holds less than the whole file, so the upload is not
+          // complete and no video exists yet.
+          if (held < record.sizeBytes) record.finalBytesSent = false;
+          this.deps.store.put(record);
+          failures = 0;
+          if (held === record.sizeBytes) {
+            record.offsetKnown = false;
+            return stop("Google holds every byte but has not yet confirmed the video");
+          }
+          continue;
+        }
+
+        if (res.status === 404 || res.status === 410) {
+          record.state = "expired";
+          delete record.sessionUri;
+          this.deps.store.put(record);
+          return VideoUploader.settledResult(record)!;
+        }
+
+        const err = await apiError(res, sentBytes > 0 ? "Sending video bytes" : "Reading the upload's progress");
+        if (TRANSIENT_STATUSES.has(res.status)) {
           record.offsetKnown = false;
           this.deps.store.put(record);
-          if (e.kind === "canceled") return stop("the call was canceled");
-          lastError = e.message;
+          lastError = err.message;
           failures++;
-          if (failures >= MAX_TRANSIENT_FAILURES) return stop(`${failures} requests in a row got no response`);
+          if (failures >= MAX_TRANSIENT_FAILURES) return stop(`${failures} requests in a row failed`);
           if (budget.canWait(RETRY_WAIT_MS)) await this.deps.sleep(RETRY_WAIT_MS);
           continue;
         }
-        throw e;
-      }
-
-      if (res.status === 200 || res.status === 201) {
-        const body = await readJson(res);
-        const id = typeof body?.id === "string" ? body.id : undefined;
-        record.state = "completed";
+        // Authorization and rate problems leave the session usable for a
+        // later call once fixed.
+        if (res.status === 401 || res.status === 403 || res.status === 429) {
+          record.offsetKnown = false;
+          this.deps.store.put(record);
+          lastError = err.message;
+          return stop("Google refused the request; the session is kept for a later call");
+        }
+        // Any other answer is a definite refusal of this request: the upload
+        // did not complete, and the session is not used again.
+        record.state = "failed";
+        record.detail = err.message;
         delete record.sessionUri;
         record.finalBytesSent = false;
-        record.offsetKnown = true;
-        record.bytesConfirmed = record.sizeBytes;
-        record.video = {
-          videoId: id ?? "",
-          privacyStatus: body?.status?.privacyStatus,
-          uploadStatus: body?.status?.uploadStatus,
-          publishAt: body?.status?.publishAt,
-          title: body?.snippet?.title,
-        };
         this.deps.store.put(record);
-        return completedResult(record);
+        return { ...VideoUploader.settledResult(record)!, error: err.message };
       }
-
-      if (res.status === 308) {
-        const held = receivedFromRange(res.headers.get("range"));
-        if (held === undefined || held > record.sizeBytes) {
-          lastError = "Google's progress report could not be read";
-          return stop("Google's progress report could not be read");
-        }
-        if (sentBytes > 0) {
-          msPerByte = (this.deps.clock() - started) / sentBytes;
-        }
-        record.bytesConfirmed = held;
-        record.offsetKnown = true;
-        // Google holds less than the whole file, so the upload is not
-        // complete and no video exists yet.
-        if (held < record.sizeBytes) record.finalBytesSent = false;
-        this.deps.store.put(record);
-        failures = 0;
-        if (held === record.sizeBytes) {
-          record.offsetKnown = false;
-          return stop("Google holds every byte but has not yet confirmed the video");
-        }
-        continue;
-      }
-
-      if (res.status === 404 || res.status === 410) {
-        record.state = "expired";
-        delete record.sessionUri;
-        this.deps.store.put(record);
-        return VideoUploader.settledResult(record)!;
-      }
-
-      const err = await apiError(res, sentBytes > 0 ? "Sending video bytes" : "Reading the upload's progress");
-      if (TRANSIENT_STATUSES.has(res.status)) {
-        record.offsetKnown = false;
-        this.deps.store.put(record);
-        lastError = err.message;
-        failures++;
-        if (failures >= MAX_TRANSIENT_FAILURES) return stop(`${failures} requests in a row failed`);
-        if (budget.canWait(RETRY_WAIT_MS)) await this.deps.sleep(RETRY_WAIT_MS);
-        continue;
-      }
-      // Authorization and rate problems leave the session usable for a
-      // later call once fixed.
-      if (res.status === 401 || res.status === 403 || res.status === 429) {
-        record.offsetKnown = false;
-        this.deps.store.put(record);
-        lastError = err.message;
-        return stop("Google refused the request; the session is kept for a later call");
-      }
-      // Any other answer is a definite refusal of this request: the upload
-      // did not complete, and the session is not used again.
-      record.state = "failed";
-      record.detail = err.message;
-      delete record.sessionUri;
-      record.finalBytesSent = false;
-      this.deps.store.put(record);
-      return { ...VideoUploader.settledResult(record)!, error: err.message };
+    } catch (e) {
+      lastError = e instanceof Error ? e.message : String(e);
+      return stop("an unexpected error stopped the call");
     }
   }
 }

@@ -752,7 +752,7 @@ export function createServer(ctx: ServerContext): McpServer {
         `The file is sent in chunks (${DEFAULT_CHUNK_MIB} MiB by default); what does not fit in one call is left for youtube_video_upload_continue, which carries on from the byte Google holds. ` +
         "Progress, including the upload's session address, is recorded in a state file beside the credentials (mode 0600) and is never returned. " +
         RESULT_NOTE +
-        "A file that already has an upload in progress is refused (continue or abandon it instead), as is a file already uploaded unless upload_again is true. " +
+        "A file that already has an upload in progress is refused (continue or abandon it instead), as is a file already uploaded unless upload_again is true; a file is matched by its path and by its content, so a moved or copied file counts as the same. " +
         "When the upload completes, the result reports what YouTube stored (videoId, privacyStatus, uploadStatus, publishAt) and says plainly if the stored privacy or publish time differs from what was asked. " +
         `Rejects, before sending: a relative path; a missing, unreadable, empty or over-256-GiB file; a title that is empty, over 100 characters or contains < or >; a description over 5000 characters or with < or >; tags over ${MAX_TAGS_LENGTH} characters as YouTube counts them; a non-numeric categoryId; publishAt that is not an ISO 8601 date-time with timezone, is less than ${PUBLISH_AT_MIN_LEAD_MS / 60_000} minutes away, or is given without privacyStatus private. ` +
         "privacyStatus and selfDeclaredMadeForKids are required (YouTube would otherwise default to public). videos.insert costs 1 unit of a separate upload quota (100 uploads a day by default). " +
@@ -831,9 +831,11 @@ export function createServer(ctx: ServerContext): McpServer {
         "If the upload had in fact completed (for example the last response was lost), it reports the video without sending anything. " +
         BUDGET_NOTE +
         RESULT_NOTE +
-        "Refuses if the file changed since the upload began. Once a requested publishAt has passed it only reads the status and sends nothing more, since finishing would publish at once. " +
+        "The upload is found by the file's path or, for a moved file, its content; a file that is gone or changed can still be checked when its last bytes were already sent. " +
+        "Otherwise refuses a file that changed since the upload began. Sends no chunk that could still be in flight at a requested publishAt, since finishing after it would publish at once. " +
+        "Refused while another server process sharing the state file is running the same upload. " +
         STRICT_NOTE +
-        "dry_run: true reports what this server has recorded for the file and sends nothing. " +
+        "dry_run: true runs the same checks, reports what this server has recorded and what the real call would do, and sends nothing. " +
         "Requires the same scopes as youtube_video_upload.",
       inputSchema: strictArgs({
         filePath: z.string().describe("Absolute path of the file given to youtube_video_upload"),
@@ -843,31 +845,10 @@ export function createServer(ctx: ServerContext): McpServer {
     async ({ filePath, dry_run }, extra) => {
       const budget = new UploadBudget(clock);
       try {
-        const file = checkVideoFile(filePath);
         assertScope(ctx.getScopes(), VIDEO_UPLOAD_SCOPES, "Continuing a video upload");
         const { uploader } = getUploader();
-        if (dry_run === true) {
-          const record = uploader.recordFor(file);
-          return safeResult({
-            dry_run: true,
-            nothing_sent: true,
-            recorded: VideoUploader.settledResult(record) ?? {
-              state: record.state,
-              videoCreated: record.finalBytesSent ? "unknown" : false,
-              bytesConfirmed: record.bytesConfirmed,
-              totalBytes: record.sizeBytes,
-              confirmedCountIsCurrent: record.offsetKnown,
-            },
-            would_send:
-              record.state === "in_progress"
-                ? [
-                    ...(record.offsetKnown ? [] : [{ step: "ask Google how many bytes it holds", method: "PUT", headers: { "Content-Range": `bytes */${record.sizeBytes}` } }]),
-                    { step: "send the remaining bytes in chunks", method: "PUT", chunkBytes: record.chunkBytes },
-                  ]
-                : [],
-          });
-        }
-        return safeResult(await uploader.continueUpload(file, extra.signal, budget));
+        if (dry_run === true) return safeResult(uploader.dryContinue(filePath, budget));
+        return safeResult(await uploader.continueUpload(filePath, extra.signal, budget));
       } catch (e) {
         return safeError(e);
       }
@@ -880,6 +861,7 @@ export function createServer(ctx: ServerContext): McpServer {
       description:
         "Drop an unfinished upload of this file so it is never sent to again, allowing a fresh youtube_video_upload. " +
         "If the last bytes were ever sent, it first asks Google whether the upload completed; if it did, it reports the video and abandons nothing, and if Google cannot be reached it refuses. " +
+        "Works for a file that has since moved, changed or gone. " +
         "The session is left to expire at Google. " +
         STRICT_NOTE +
         "Requires the same scopes as youtube_video_upload.",
@@ -890,10 +872,9 @@ export function createServer(ctx: ServerContext): McpServer {
     async ({ filePath }, extra) => {
       const budget = new UploadBudget(clock);
       try {
-        const file = checkVideoFile(filePath);
         assertScope(ctx.getScopes(), VIDEO_UPLOAD_SCOPES, "Abandoning a video upload");
         const { uploader } = getUploader();
-        return safeResult(await uploader.abandon(file, extra.signal, budget));
+        return safeResult(await uploader.abandon(filePath, extra.signal, budget));
       } catch (e) {
         return safeError(e);
       }
@@ -909,6 +890,17 @@ export function createServer(ctx: ServerContext): McpServer {
       `The ${what} request was sent but ${e.message}, so it may or may not have taken effect. ` +
         "Calling again is safe: the call checks for an existing one first and reports it instead of adding another."
     );
+  }
+
+  // An insert Google accepted whose response body was lost.
+  function insertAcceptedUnread(what: string, status: number, e: unknown, ids: Record<string, string>): Record<string, unknown> {
+    return {
+      inserted: true,
+      ...ids,
+      note:
+        `Google accepted the insert (HTTP ${status}), but its response could not be read (${e instanceof Error ? e.message : String(e)}), so the new ${what}'s details are unknown. ` +
+        "Calling again is safe: the call finds the existing one and reports it instead of adding another.",
+    };
   }
 
   server.registerTool(
@@ -1005,7 +997,12 @@ export function createServer(ctx: ServerContext): McpServer {
           throw e;
         }
         if (res.status !== 200 && res.status !== 201) throw await apiError(res, "Inserting the caption track");
-        const body = await readJson(res);
+        let body: any;
+        try {
+          body = await readJson(res);
+        } catch (e) {
+          return safeResult(insertAcceptedUnread("caption track", res.status, e, { videoId, language, name }));
+        }
         return safeResult({
           inserted: true,
           captionId: body?.id,
@@ -1104,7 +1101,12 @@ export function createServer(ctx: ServerContext): McpServer {
           throw e;
         }
         if (res.status !== 200 && res.status !== 201) throw await apiError(res, "Adding the video to the playlist");
-        const body = await readJson(res);
+        let body: any;
+        try {
+          body = await readJson(res);
+        } catch (e) {
+          return safeResult(insertAcceptedUnread("playlist item", res.status, e, { videoId, playlistId }));
+        }
         const storedPosition = body?.snippet?.position;
         return safeResult({
           inserted: true,
