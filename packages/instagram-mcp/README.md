@@ -4,17 +4,20 @@ MCP server for Instagram professional accounts (Business or Creator),
 using the
 [Instagram API with Unified Login](https://developers.facebook.com/documentation/instagram-platform/instagram-api-with-unified-login/get-started)
 on `graph.facebook.com`: account stats, recent media, live stories,
-media and account insights, weekly Monday-based totals, and publishing a
-single feed image or image Story.
+media and account insights, weekly Monday-based totals, publishing a
+single feed image, image Story or Reel, and posting a comment on the
+account's own media.
 
-Every request goes to `https://graph.facebook.com`. The read tools only
-send GET requests. The two publish tools are the only ones that send a
-POST, and only to `/{ig-user-id}/media` and `/{ig-user-id}/media_publish`
-(see [Publishing](#publishing)). The server has no tool that edits,
-comments or deletes, so a published post cannot be removed through it.
-Redirects are not followed, no request is retried, and a request with no
-response after 30 seconds is aborted. Tool errors come back flagged
-`isError`.
+Every request goes to `https://graph.facebook.com`, except a Reel's video
+bytes, which go to `https://rupload.facebook.com` (see [Reels](#reels)).
+The read tools only send GET requests. Only the write tools send a POST:
+to `/{ig-user-id}/media` and `/{ig-user-id}/media_publish` on the graph
+host (see [Publishing](#publishing)), to `/{media-id}/comments` for a
+comment, and to `/ig-api-upload/{version}/{container-id}` on the upload
+host. The server has no tool that edits or deletes, so a published post or
+comment cannot be removed through it. Redirects are not followed, no
+request is retried, and a request with no response after 30 seconds is
+aborted. Tool errors come back flagged `isError`.
 
 ## Tools
 
@@ -29,9 +32,15 @@ response after 30 seconds is aborted. Tool errors come back flagged
 | `instagram_publishing_limit` | Read-only. `quota_usage` (posts published in the current rolling 24 hours) and `config` (`quota_total`, `quota_duration` in seconds), from `/{ig-user-id}/content_publishing_limit`. |
 | `instagram_publish_image` | **Posts publicly.** Publishes one JPEG to the feed. Params: `image_url`, `caption` (optional), `alt_text` (optional), `dry_run` (optional, default false). See [Publishing](#publishing). |
 | `instagram_publish_story` | **Posts publicly.** Publishes one JPEG as a Story. Params: `image_url`, `dry_run` (optional, default false). No caption or alt text; passing either is refused. See [Publishing](#publishing). |
+| `instagram_reel_create` | Starts a Reel; does not publish. Creates a Reel container from a local file (`video_path`, uploaded by this server) or a public `video_url`. Params: one of `video_path` / `video_url`, `caption`, `cover_url`, `thumb_offset` (ms), `share_to_feed`, `dry_run`. Returns the container id, whether the upload finished, and its status. See [Reels](#reels). |
+| `instagram_reel_upload` | Continues a local-file upload that did not finish. Params: `container_id`, `video_path` (the same, unchanged file), `offset` (optional, default 0), `dry_run`. |
+| `instagram_reel_status` | Read-only. A Reel container's `status_code` and what to do next, plus this server's record of it. Params: `container_id`; omit it to list the containers this server created for the account in the last 7 days. |
+| `instagram_publish_reel` | **Posts publicly.** Publishes a Reel container that Meta reports `FINISHED`, once. Params: `container_id`, `dry_run`. |
+| `instagram_post_comment` | **Posts publicly.** One comment on the account's own post or Reel (for example a first comment). Params: `media_id`, `message`, `dry_run`. |
 
-The first seven tools only read. The two publish tools post to the
-account and cannot be undone through this server.
+The first seven tools and `instagram_reel_status` only read. The publish
+and comment tools post to the account and cannot be undone through this
+server.
 
 ### Why the weekly tool leaves out reach
 
@@ -80,11 +89,12 @@ required.
    if you want the publish tools to work. Remove the other permissions.
    - `instagram_basic`: profile and media.
    - `instagram_manage_insights`: account and media insights.
-   - `instagram_content_publish`: publishing feed images and Stories, and
-     reading the publishing limit. Meta's permission table for publishing
+   - `instagram_content_publish`: publishing feed images, Stories and
+     Reels, and reading the publishing limit. Meta's permission table for publishing
      also lists `pages_read_engagement`. Without `instagram_content_publish`, the
      publish tools return a permission error naming it and the read tools
      are unaffected.
+   - `instagram_manage_comments`: only for `instagram_post_comment`.
 3. Choose the **token expiration**. "Never" is one of the options. Note
    the date if you pick one that expires.
 4. **Use this configuration.** It asks for a redirect URL, which must be
@@ -312,6 +322,82 @@ The server never sees the file, so these are documented, not checked:
 - **Permissions:** `instagram_content_publish` and `instagram_basic`
   (Meta's table also lists `pages_read_engagement`).
 
+## Reels
+
+A Reel takes several calls, because Meta processes the video for up to
+several minutes (it suggests checking about once a minute, for up to 5
+minutes) and every call here ends within about 45 seconds:
+
+1. `instagram_reel_create` sends `POST /{ig-user-id}/media` with
+   `media_type=REELS` and either `video_url` or `upload_type=resumable`,
+   plus `caption`, `cover_url`, `thumb_offset` and `share_to_feed` when
+   given. With `video_path` it then sends the file in one request (below).
+   It reads the container's status once if time allows.
+2. `instagram_reel_status` with the container id, until it is `FINISHED`.
+3. `instagram_publish_reel` reads the status once, and only on `FINISHED`
+   sends one `media_publish` request, then reads the published Reel.
+
+Try `dry_run: true` on any of them first: it runs every input check and
+the record checks, and returns the requests that would be sent, without
+sending any (no account lookup either; a missing `user_id` is noted).
+
+### Sending a local file
+
+The bytes go to
+`https://rupload.facebook.com/ig-api-upload/{version}/{container-id}`, a
+URL this server builds from the API version and the numeric container id.
+The `uri` in Meta's create reply is never used as a target. The request
+carries the token in an `Authorization: OAuth` header (rupload's
+documented form), `offset`, `file_size`, and the file's bytes from
+`offset` to the end. Like every request it refuses redirects, any other
+host, port, path or query, and is redacted in errors.
+
+`video_path` must be an absolute path to a non-empty `.mp4` or `.mov`
+file of at most 300 MB. The upload request gets all of the call's
+remaining time except 3 seconds. Typical short Reels (10 to 30 MB) fit in
+one call. If the upload does not finish (a slow link, a network error, a
+cancel, or Meta not confirming it), the result is an error that names the
+container and says `upload: incomplete`; nothing is public. Continue with
+`instagram_reel_upload` (same `container_id` and `video_path`). It first
+reads the container's status: `FINISHED` means the video arrived, and
+`PUBLISHED`, `ERROR` and `EXPIRED` are reported; otherwise it sends the
+file again. Meta documents `offset` as the first byte being sent, but not,
+for Instagram containers, how to read how much of an interrupted upload it
+kept, so the default (0) resends the whole file. A file too large to send
+within one call over the available link cannot be uploaded this way:
+host it and pass `video_url` instead.
+
+### Records, and what a retry can do
+
+Every container is recorded in
+`~/.config/instagram-mcp/instagram-<slug>-reels.json` (mode 0600, kept 7
+days) before anything more is sent for it: account id, when, from a file
+or URL, whether the upload finished, and whether a publish was sent.
+
+- **After a timeout or cancel** the client may never see a result.
+  `instagram_reel_status` with no `container_id` lists the recorded
+  containers, so a created container can always be found. A create that
+  fails without a reply from Meta may have made a container whose id is
+  unknown; it is never published by this server and Meta expires it
+  after 24 hours.
+- **Publishing refuses**, saying which: a container with no record here,
+  one created on another account, one already published, one whose
+  publish request was sent with an unknown outcome, and one whose status
+  is not `FINISHED`. The record is written before `media_publish` is
+  sent, so no retry or later call sends a second one for that container.
+  An unreadable record file stops creating and publishing until it is
+  fixed or removed.
+- **One upload per container, one publish and one comment at a time** per
+  server.
+
+### Comments
+
+`instagram_post_comment` reads the media's `owner` and refuses media that
+is not this account's, or whose owner Meta does not return. It sends one
+`POST /{media-id}/comments` with the `message` form-encoded (at most 2,200
+characters), never retried; an unknown outcome says to check the post's
+comments before trying again.
+
 ## Token expiry
 
 Whether the token expires depends on the expiration chosen in the Unified
@@ -387,6 +473,12 @@ follows, `NON_FOLLOWER` is unfollows).
   response shape, and the form-encoded POST body follow Meta's
   documentation and are covered by tests with a fake `fetch`, but have
   not been run against the live API.
+- **Reels and comments:** not yet run against the live API. In
+  particular: that rupload accepts the token in the `Authorization`
+  header for a Unified login token; whether a resend from offset 0 after
+  an interrupted upload is accepted; Meta's reply shapes for the upload
+  and for an upload error; the `status` field's text; that comment
+  `owner` is returned; and the comment length limit.
 
 ## Development
 
@@ -401,11 +493,17 @@ resolution, the expiry checks, atomic 0600 writes, the publishing flow
 (every container status, the time budget and per-request timeouts,
 canceling before and after `media_publish`, failed and unreadable
 publish responses, input limits and their boundaries, unknown arguments
-through a real MCP client, caption encoding, dry runs), and that the token never appears in any tool output, error or
+through a real MCP client, caption encoding, dry runs), Reels (upload in
+one call, timeouts cut to the call's time, a network error or cancel
+mid-upload and continuing, every container status, refusing unfinished,
+foreign and already-published containers, host pinning), comments, and
+that the token never appears in any tool output, error or
 `save-token` output. One test collects every request made by every tool
 in the suite and checks that each went to `https://graph.facebook.com`,
 that the read tools sent only GETs, and that only the publish tools sent
-POSTs, only to `/{id}/media` and `/{id}/media_publish`.
+POSTs, only to `/{id}/media` and `/{id}/media_publish`; a second does the
+same for the Reel and comment tools, with `rupload.facebook.com` as the
+only other host.
 
 ## License
 
