@@ -1,10 +1,10 @@
 // Reels: input checks for the video, the time budget of a Reel call, and
-// the record file of Reel containers this server created.
-import { randomBytes } from "node:crypto";
-import { closeSync, mkdirSync, openSync, readFileSync, rmSync, statSync, writeSync } from "node:fs";
+// the records of Reel containers this server created.
+import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, rmSync, statSync, writeSync } from "node:fs";
 import { open } from "node:fs/promises";
-import { dirname, extname, isAbsolute, join } from "node:path";
+import { extname, isAbsolute, join } from "node:path";
 import { assertSlug, writeJsonAtomic } from "./credentials.js";
+import { InstagramApiError } from "./graph.js";
 import { MIN_REQUEST_MS, NOTHING_SENT, PUBLISH_BUDGET_MS } from "./publish.js";
 
 // Meta's documented Reel limits: at most 300 MB (counted here in decimal
@@ -23,11 +23,34 @@ export const RECORD_RETAIN_DAYS = 7;
 export const UPLOAD_TAIL_MS = 3_000;
 // The longest an upload request can get in one call.
 export const UPLOAD_MAX_MS = PUBLISH_BUDGET_MS - UPLOAD_TAIL_MS;
-// The record file's lock: how long a call waits for another process to
-// release it, and the age past which a lock is taken to be left behind by a
-// process that died holding it (a holder keeps it for milliseconds).
-export const RECORD_LOCK_WAIT_MS = 2_000;
-export const RECORD_LOCK_STALE_MS = 10_000;
+// How long after a publish request was sent a FINISHED status is taken to
+// confirm that it published nothing. Far longer than the request's own
+// timeout, so the request has ended on both sides before its container can
+// be published again.
+export const PUBLISH_SETTLE_MS = 5 * 60_000;
+
+// Meta's error replies to media_publish that mean the request published
+// nothing, so the container may be published again. A code qualifies only
+// when Meta's content-publishing error documentation
+// (developers.facebook.com/docs/instagram-platform/instagram-graph-api/reference/error-codes)
+// gives it, with this HTTP status and subcode, a meaning under which no
+// media was created: the container was not ready, or the account's daily
+// publishing limit stopped the request. Codes whose documented fix is to
+// retry (server errors, timeouts, temporary errors), codes that are not
+// specific to publishing, and any code whose effect is not certain stay
+// off the list: their outcome is unknown.
+export const PUBLISH_DEFINITE_REFUSALS: ReadonlyArray<{ status: number; code: number; subcode: number; meaning: string }> = [
+  { status: 400, code: 9007, subcode: 2207027, meaning: "the media is not ready to be published" },
+  { status: 400, code: 9, subcode: 2207042, meaning: "the account reached its daily publishing limit" },
+];
+
+// True only when `e` is Meta's reply matching PUBLISH_DEFINITE_REFUSALS.
+export function definitelyRefused(e: unknown): e is InstagramApiError {
+  return (
+    e instanceof InstagramApiError &&
+    PUBLISH_DEFINITE_REFUSALS.some((r) => r.status === e.status && r.code === e.code && r.subcode === e.subcode)
+  );
+}
 
 export interface VideoFile {
   path: string;
@@ -108,8 +131,45 @@ export class CallBudget {
   }
 }
 
+
+// Thrown when a read of the video file outlasts the time it was given.
+export class ReadTimedOutError extends Error {
+  constructor(ms: number) {
+    super(`the video file was not read within ${ms / 1000} s`);
+    this.name = "ReadTimedOutError";
+  }
+}
+
+// Runs `read` with at most `ms` milliseconds and `signal` as its cancel.
+// Settles as soon as either fires, even if the read itself ignores its
+// signal (a file a cloud drive must first download can stall inside the
+// file system), so the call's result is never held up by the read.
+export function readWithin(
+  read: (path: string, signal: AbortSignal) => Promise<VideoBytes>,
+  path: string,
+  signal: AbortSignal,
+  ms: number
+): Promise<VideoBytes> {
+  const ac = new AbortController();
+  const timer = setTimeout(() => ac.abort(new ReadTimedOutError(ms)), ms);
+  const onCancel = () => ac.abort(signal.reason);
+  signal.addEventListener("abort", onCancel, { once: true });
+  if (signal.aborted) onCancel();
+  return new Promise<VideoBytes>((resolve, reject) => {
+    if (ac.signal.aborted) return reject(ac.signal.reason);
+    ac.signal.addEventListener("abort", () => reject(ac.signal.reason), { once: true });
+    read(path, ac.signal).then(resolve, reject);
+  }).finally(() => {
+    clearTimeout(timer);
+    signal.removeEventListener("abort", onCancel);
+  });
+}
+
 export type UploadState = "not started" | "incomplete" | "complete";
 
+// What this server knows about one container when it was created, plus
+// the progress of its upload. Written once at create, then changed only by
+// the calls that upload to it.
 export interface ReelRecord {
   container_id: string;
   // The professional account the container was created on.
@@ -120,171 +180,285 @@ export interface ReelRecord {
   video_path?: string;
   file_size?: number;
   file_mtime_ms?: number;
-  upload?: UploadState;
+  // "complete" is never stored here: it is the container's uploaded marker.
+  upload?: Exclude<UploadState, "complete">;
   // How many upload requests for this container got no reply in time.
   upload_timeouts?: number;
-  // Set before media_publish is sent, so a retry can never send a second
-  // one for this container. "rejected" means Meta replied with an error, so
-  // nothing was published and the container may be published again.
-  publish?: {
-    sent_at: string;
-    outcome: "unknown" | "published" | "rejected";
-    media_id?: string;
-    error_code?: number;
-    error_subcode?: number;
+}
+
+// Why a publish attempt is known to have published nothing.
+export interface Closure {
+  reason: "refused" | "not published";
+  at: string;
+  error_code?: number;
+  error_subcode?: number;
+}
+
+export interface PublishState {
+  // The newest publish attempt for the container, if any.
+  attempt?: { n: number; sent_at: string; closed?: Closure };
+  published?: { at: string; media_id?: string };
+}
+
+// A record as read, with the facts kept in its marker files.
+export interface ReelView extends Omit<ReelRecord, "upload"> {
+  upload?: UploadState;
+  publish: PublishState;
+}
+
+// True when a publish request may have published the container, so no
+// other may be sent: it was published, or its newest attempt is not known
+// to have published nothing.
+export function publishBlocked(p: PublishState): boolean {
+  return p.published !== undefined || (p.attempt !== undefined && p.attempt.closed === undefined);
+}
+
+// The publish state as shown in a tool result.
+export function publishSummary(p: PublishState): Record<string, unknown> | undefined {
+  if (p.published) return { outcome: "published", ...(p.published.media_id ? { media_id: p.published.media_id } : {}), at: p.published.at };
+  if (!p.attempt) return undefined;
+  const c = p.attempt.closed;
+  return {
+    sent_at: p.attempt.sent_at,
+    outcome: c ? c.reason : "unknown",
+    ...(c?.error_code !== undefined ? { error_code: c.error_code } : {}),
+    ...(c?.error_subcode !== undefined ? { error_subcode: c.error_subcode } : {}),
   };
 }
 
-// The fields a change to an existing record may set.
-export type ReelChange = Partial<Pick<ReelRecord, "upload" | "upload_timeouts" | "publish">>;
-
-export function reelRecordsPath(tokenDir: string, slug: string): string {
-  assertSlug(slug);
-  return join(tokenDir, `instagram-${slug}-reels.json`);
+// A container id goes into file names, so only a plain numeric id is
+// accepted: it cannot name a path outside the record directory.
+export function assertContainerId(id: string): void {
+  if (typeof id !== "string" || !/^[0-9]{1,30}$/.test(id)) {
+    throw new Error(`${JSON.stringify(String(id)).slice(0, 40)} is not a numeric container id.`);
+  }
 }
 
-function isRecord(r: any): r is ReelRecord {
+export function reelRecordDir(tokenDir: string, slug: string): string {
+  assertSlug(slug);
+  return join(tokenDir, `instagram-${slug}-reels`);
+}
+
+function isRecord(r: any, id: string): r is ReelRecord {
   return (
     r !== null &&
     typeof r === "object" &&
-    typeof r.container_id === "string" &&
+    r.container_id === id &&
     typeof r.account_id === "string" &&
     typeof r.created_at === "string" &&
     (r.source === "file" || r.source === "url")
   );
 }
 
-// The Reel containers this server created, in a JSON file next to the
-// credentials (mode 0600). It is what lets publishing refuse a container
-// that is not this account's or that was already sent for publishing, and
-// lets the status tool list containers whose create call's result never
-// reached the client. Read on every use; written atomically. Several server
-// processes may share the file, so every read-modify-write holds a lock
-// file and merges its change into the records as they are at that moment.
+// The Reel containers this server created: one directory (mode 0700) next
+// to the credentials, holding for each container `<id>.json` (its record)
+// and marker files that are only ever created, exclusively, never changed:
+//   <id>.uploaded            Meta confirmed the whole upload.
+//   <id>.publish-<n>         publish attempt n was sent (n counts from 1).
+//   <id>.publish-<n>.closed  attempt n is known to have published nothing.
+//   <id>.published           the container was published.
+// Each container's files are its own, so processes working on different
+// containers never touch the same file. A new publish attempt is the
+// exclusive create of the next attempt's marker, so across any number of
+// processes at most one request is ever sent per attempt, and an attempt is
+// made only after the one before it is closed. Files are mode 0600;
+// everything of a container is removed RECORD_RETAIN_DAYS after it was
+// created.
 export class ReelRecords {
   constructor(
-    readonly path: string,
+    readonly dir: string,
     private readonly now: () => Date
   ) {}
 
-  all(): ReelRecord[] {
+  // Creates the directory if needed; throws if it is unusable.
+  ready(): void {
+    try {
+      mkdirSync(this.dir, { recursive: true, mode: 0o700 });
+      if (!statSync(this.dir).isDirectory()) throw new Error("not a directory");
+    } catch (e) {
+      throw new Error(`The Reel record directory ${this.dir} is not usable (${(e as NodeJS.ErrnoException)?.code ?? messageOf(e)}).`);
+    }
+  }
+
+  private file(id: string, suffix: string): string {
+    assertContainerId(id);
+    return join(this.dir, `${id}${suffix}`);
+  }
+
+  // Records a newly created container; refuses one already recorded.
+  add(record: ReelRecord): void {
+    this.ready();
+    if (!this.create(this.file(record.container_id, ".json"), record)) {
+      throw new Error(`Container ${record.container_id} is already recorded.`);
+    }
+  }
+
+  // The container's record and markers, or undefined when it has no record
+  // (or its record has expired, which removes its files).
+  get(id: string): ReelView | undefined {
+    const rec = this.readRecord(id);
+    if (!rec) return undefined;
+    if (Date.parse(rec.created_at) < this.now().getTime() - RECORD_RETAIN_DAYS * 86_400_000) {
+      this.forget(id);
+      return undefined;
+    }
+    return {
+      ...rec,
+      ...(rec.source === "file" ? { upload: existsSync(this.file(id, ".uploaded")) ? "complete" : rec.upload ?? "not started" } : {}),
+      publish: this.publishState(id),
+    };
+  }
+
+  // Every recorded container, oldest first, and the names of record files
+  // that could not be read.
+  all(): { reels: ReelView[]; unreadable: string[] } {
+    let names: string[];
+    try {
+      names = readdirSync(this.dir);
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException)?.code === "ENOENT") return { reels: [], unreadable: [] };
+      throw e;
+    }
+    const reels: ReelView[] = [];
+    const unreadable: string[] = [];
+    for (const name of names) {
+      const m = /^([0-9]{1,30})\.json$/.exec(name);
+      if (!m) continue;
+      try {
+        const v = this.get(m[1]);
+        if (v) reels.push(v);
+      } catch {
+        unreadable.push(name);
+      }
+    }
+    reels.sort((a, b) => a.created_at.localeCompare(b.created_at));
+    return { reels, unreadable };
+  }
+
+  // Changes the upload fields of a container's record: `change` gets the
+  // record as it is on disk, and the result replaces it through a temp
+  // file renamed over it, so a reader never sees half a record.
+  update(id: string, change: (current: ReelRecord) => Pick<ReelRecord, "upload" | "upload_timeouts">): ReelRecord {
+    const current = this.readRecord(id);
+    if (!current) throw new Error(`Container ${id} has no record.`);
+    const next = { ...current, ...change(current) };
+    writeJsonAtomic(this.file(id, ".json"), next);
+    return next;
+  }
+
+  markUploaded(id: string): void {
+    this.create(this.file(id, ".uploaded"), { at: this.now().toISOString() });
+  }
+
+  markPublished(id: string, mediaId?: string): void {
+    this.create(this.file(id, ".published"), { at: this.now().toISOString(), ...(mediaId ? { media_id: mediaId } : {}) });
+  }
+
+  // Claims the next publish attempt, before media_publish is sent. Returns
+  // its number, or throws BlockedError (sending nothing) when the container
+  // was published or an earlier attempt is not closed, including one that
+  // another process claimed a moment ago.
+  beginPublish(id: string, sentAt: string): number {
+    for (;;) {
+      const p = this.publishState(id);
+      if (publishBlocked(p)) throw new BlockedError(p);
+      const n = (p.attempt?.n ?? 0) + 1;
+      if (this.create(this.file(id, `.publish-${n}`), { sent_at: sentAt })) return n;
+    }
+  }
+
+  // Records that attempt `n` published nothing; a later attempt may follow.
+  closeAttempt(id: string, n: number, closure: Closure): void {
+    this.create(this.file(id, `.publish-${n}.closed`), closure);
+  }
+
+  publishState(id: string): PublishState {
+    const out: PublishState = {};
+    const published = this.readJson(this.file(id, ".published"));
+    if (published) out.published = { at: String(published.at ?? "unknown"), ...(typeof published.media_id === "string" ? { media_id: published.media_id } : {}) };
+    // Attempts are claimed in order, so the newest is the last that exists.
+    let n = 0;
+    while (existsSync(this.file(id, `.publish-${n + 1}`))) n++;
+    if (n > 0) {
+      const sent = this.readJson(this.file(id, `.publish-${n}`));
+      const closed = this.readJson(this.file(id, `.publish-${n}.closed`));
+      out.attempt = { n, sent_at: String(sent?.sent_at ?? "unknown"), ...(closed ? { closed: closed as Closure } : {}) };
+    }
+    return out;
+  }
+
+  private readRecord(id: string): ReelRecord | undefined {
+    const path = this.file(id, ".json");
     let raw: string;
     try {
-      raw = readFileSync(this.path, "utf-8");
+      raw = readFileSync(path, "utf-8");
     } catch (e) {
-      if ((e as NodeJS.ErrnoException)?.code === "ENOENT") return [];
-      throw this.unreadable((e as NodeJS.ErrnoException)?.code ?? String(e));
+      if ((e as NodeJS.ErrnoException)?.code === "ENOENT") return undefined;
+      throw this.unreadable(path, (e as NodeJS.ErrnoException)?.code ?? String(e));
     }
     let parsed: any;
     try {
       parsed = JSON.parse(raw);
     } catch {
-      throw this.unreadable("not valid JSON");
+      throw this.unreadable(path, "not valid JSON");
     }
-    if (!Array.isArray(parsed?.reels) || !parsed.reels.every(isRecord)) throw this.unreadable("unexpected contents");
-    return parsed.reels;
+    if (!isRecord(parsed, id)) throw this.unreadable(path, "unexpected contents");
+    return parsed;
   }
 
-  get(containerId: string): ReelRecord | undefined {
-    return this.all().find((r) => r.container_id === containerId);
-  }
-
-  // Records a newly created container.
-  async add(record: ReelRecord, waitMs = RECORD_LOCK_WAIT_MS): Promise<void> {
-    await this.locked(waitMs, () => {
-      const all = this.all();
-      if (all.some((r) => r.container_id === record.container_id)) throw new Error(`Container ${record.container_id} is already recorded.`);
-      this.write(all, record);
-    });
-  }
-
-  // The one way a record changes: `change` gets the record as it is on
-  // disk under the lock, and the fields it returns are merged into it, so a
-  // field another call or process wrote is never dropped. `change` may
-  // throw to refuse, which writes nothing; check-and-set steps such as
-  // marking a publish as sent are therefore atomic across processes.
-  async update(containerId: string, change: (current: ReelRecord) => ReelChange, waitMs = RECORD_LOCK_WAIT_MS): Promise<ReelRecord> {
-    return this.locked(waitMs, () => {
-      const all = this.all();
-      const current = all.find((r) => r.container_id === containerId);
-      if (!current) throw new Error(`Container ${containerId} has no record.`);
-      const next = { ...current, ...change(current) };
-      this.write(all, next);
-      return next;
-    });
-  }
-
-  // Writes `all` with `record` in place of its container's entry, dropping
-  // records older than RECORD_RETAIN_DAYS.
-  private write(all: ReelRecord[], record: ReelRecord): void {
-    const cutoff = this.now().getTime() - RECORD_RETAIN_DAYS * 86_400_000;
-    const kept = all.filter((r) => r.container_id !== record.container_id && !(Date.parse(r.created_at) < cutoff));
-    writeJsonAtomic(this.path, { reels: [...kept, record] });
-  }
-
-  // Runs `fn` holding `<file>.lock`, created exclusively (O_EXCL). Waits up
-  // to `waitMs` for another holder; a lock older than RECORD_LOCK_STALE_MS
-  // is removed as left behind by a dead process. `fn` is synchronous, so
-  // the lock is held only while the file is read and written.
-  private async locked<T>(waitMs: number, fn: () => T): Promise<T> {
-    const lock = `${this.path}.lock`;
-    const id = `${process.pid}-${randomBytes(8).toString("hex")}`;
-    const deadline = Date.now() + Math.max(0, waitMs);
-    mkdirSync(dirname(this.path), { recursive: true, mode: 0o700 });
-    for (;;) {
-      let fd: number;
-      try {
-        fd = openSync(lock, "wx", 0o600);
-      } catch (e) {
-        const code = (e as NodeJS.ErrnoException)?.code;
-        if (code !== "EEXIST") throw new Error(`Could not lock the Reel record file ${this.path} (${code ?? String(e)}).`);
-        if (this.removeIfStale(lock)) continue;
-        if (Date.now() >= deadline) {
-          throw new Error(`The Reel record file ${this.path} is locked by another process (${lock}) and was not released in time.`);
-        }
-        await new Promise((r) => setTimeout(r, 15));
-        continue;
-      }
-      try {
-        writeSync(fd, id);
-      } finally {
-        closeSync(fd);
-      }
-      try {
-        return fn();
-      } finally {
-        this.release(lock, id);
-      }
-    }
-  }
-
-  private release(lock: string, id: string): void {
+  // A marker's contents, or undefined when it does not exist. A marker
+  // still being written reads as empty, which still counts as existing.
+  private readJson(path: string): any {
+    let raw: string;
     try {
-      if (readFileSync(lock, "utf-8") === id) rmSync(lock, { force: true });
-    } catch {
-      // Already gone: a waiter judged it stale.
-    }
-  }
-
-  // Removes a lock older than RECORD_LOCK_STALE_MS, if it is still the same
-  // lock when removed. True when the caller should try again at once.
-  private removeIfStale(lock: string): boolean {
-    try {
-      const before = readFileSync(lock, "utf-8");
-      if (Date.now() - statSync(lock).mtimeMs <= RECORD_LOCK_STALE_MS) return false;
-      if (readFileSync(lock, "utf-8") !== before) return true;
-      rmSync(lock, { force: true });
-      return true;
+      raw = readFileSync(path, "utf-8");
     } catch (e) {
-      // Released between the failed create and this check.
-      if ((e as NodeJS.ErrnoException)?.code === "ENOENT") return true;
+      if ((e as NodeJS.ErrnoException)?.code === "ENOENT") return undefined;
       throw e;
     }
+    try {
+      return JSON.parse(raw);
+    } catch {
+      return {};
+    }
   }
 
-  private unreadable(why: string): Error {
-    return new Error(
-      `Could not read the Reel record file ${this.path} (${why}). Fix or remove it; until then Reels cannot be created, continued or published.`
-    );
+  // Creates `path` exclusively with `data`. False when it already exists.
+  private create(path: string, data: unknown): boolean {
+    let fd: number;
+    try {
+      fd = openSync(path, "wx", 0o600);
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException)?.code === "EEXIST") return false;
+      throw e;
+    }
+    try {
+      writeSync(fd, JSON.stringify(data) + "\n");
+    } finally {
+      closeSync(fd);
+    }
+    return true;
+  }
+
+  // Removes every file of an expired container.
+  private forget(id: string): void {
+    assertContainerId(id);
+    for (const name of readdirSync(this.dir)) {
+      if (name.startsWith(`${id}.`)) rmSync(join(this.dir, name), { force: true });
+    }
+  }
+
+  private unreadable(path: string, why: string): Error {
+    return new Error(`Could not read the Reel record ${path} (${why}). Fix or remove it; until then this container cannot be continued or published.`);
   }
 }
+
+// A publish refused before sending, because one may already have gone out.
+export class BlockedError extends Error {
+  constructor(readonly state: PublishState) {
+    super("A publish request for this container may already have published it.");
+    this.name = "BlockedError";
+  }
+}
+
+const messageOf = (e: unknown): string => (e instanceof Error ? e.message : String(e));

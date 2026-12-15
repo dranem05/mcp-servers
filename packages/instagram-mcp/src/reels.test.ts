@@ -1,6 +1,6 @@
 import { test, after } from "node:test";
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { execFile } from "node:child_process";
 import { tmpdir } from "node:os";
@@ -10,7 +10,7 @@ import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { createServer } from "./server.js";
 import { credentialsPath, writeCredentialsAtomic } from "./credentials.js";
 import { apiErrorFrom, ruploadPost, ruploadUrl } from "./graph.js";
-import { CallBudget, RECORD_LOCK_STALE_MS, REEL_MAX_BYTES, ReelRecords, reelRecordsPath, validateVideoPath } from "./reels.js";
+import { CallBudget, PUBLISH_SETTLE_MS, publishSummary, REEL_MAX_BYTES, ReelRecords, reelRecordDir, validateVideoPath } from "./reels.js";
 import { FAKE_TOKEN, FAKE_USER_ID, FAKE_USER_ID_2, FAKE_USERNAME, fakeFetch, RecordedCall, Route } from "./testing.js";
 
 // Drives the Reel and comment tools through an MCP client against a fake
@@ -69,7 +69,7 @@ const plainRead: ReadVideo = async (path, signal) => {
   return { bytes: await readFile(path, { signal }), size: st.size, mtimeMs: st.mtimeMs };
 };
 
-async function harness(route: Route, dir = tokenDir(), opts: { clock?: { now: number }; readVideo?: ReadVideo } = {}) {
+async function harness(route: Route, dir = tokenDir(), opts: { clock?: { now: number }; wall?: { now: Date }; readVideo?: ReadVideo } = {}) {
   const ff = fakeFetch(route);
   const clock = opts.clock ?? { now: 0 };
   const server = createServer({
@@ -77,7 +77,7 @@ async function harness(route: Route, dir = tokenDir(), opts: { clock?: { now: nu
     tokenDir: dir,
     apiVersion: V,
     fetch: ff.fetch,
-    now: () => NOW,
+    now: () => opts.wall?.now ?? NOW,
     clock: () => clock.now,
     sleep: async (ms) => {
       clock.now += ms;
@@ -168,7 +168,10 @@ const sig = (c: RecordedCall) => `${c.method} ${c.url.host === "graph.facebook.c
 const uploads = (calls: RecordedCall[]) => calls.filter((c) => c.url.host === "rupload.facebook.com");
 const creates = (calls: RecordedCall[]) => calls.filter((c) => c.method === "POST" && c.url.pathname === MEDIA_PATH);
 const publishes = (calls: RecordedCall[]) => calls.filter((c) => c.method === "POST" && c.url.pathname === PUBLISH_PATH);
-const records = (dir: string) => JSON.parse(readFileSync(reelRecordsPath(dir, "test"), "utf-8")).reels;
+const store = (dir: string) => new ReelRecords(reelRecordDir(dir, "test"), () => NOW);
+const records = (dir: string) => store(dir).all().reels;
+// The publish outcome as the status tool shows it, or undefined if none.
+const outcome = (dir: string, id = CONTAINER_ID) => publishSummary(store(dir).get(id)!.publish)?.outcome;
 const timeoutError = () => Object.assign(new Error("timed out"), { name: "TimeoutError" });
 
 test("instagram_reel_create from a video_url creates one REELS container with every option, records it and reads its status", async () => {
@@ -513,7 +516,7 @@ test("instagram_publish_reel publishes a FINISHED container once, records it, an
   assert.equal(json.published, true);
   assert.equal(json.media_id, MEDIA_ID);
   assert.equal(json.permalink, "https://www.instagram.com/reel/AAA/");
-  assert.equal(records(h.dir)[0].publish.media_id, MEDIA_ID);
+  assert.equal(records(h.dir)[0].publish.published?.media_id, MEDIA_ID);
 
   const again = await h.call("instagram_publish_reel", { container_id: CONTAINER_ID });
   assert.equal(again.isError, true);
@@ -535,7 +538,7 @@ test("instagram_publish_reel refuses an unfinished container, and says so", asyn
     assert.equal(r.isError, true);
     assert.match(r.json.error, error);
     assert.equal(publishes(r.calls).length, 0, String(status));
-    assert.equal(records(h.dir)[0].publish, undefined, "a refused publish leaves nothing recorded");
+    assert.equal(outcome(h.dir), undefined, "a refused publish leaves nothing recorded");
     await h.close();
   }
 });
@@ -583,11 +586,26 @@ test("instagram_publish_reel refuses a container Meta reports PUBLISHED, one fro
   }
 });
 
-test("a publish with an unknown outcome is never sent again, by a retry or a later call", async () => {
-  // None of these is Meta's own refusal: a 5xx, a 4xx without Meta's error
-  // object (a proxy's page), a timeout and a network error.
+test("a media_publish response not on the allowlist never re-enables publishing: a retry, a later call and an early status check send no second request", async () => {
+  // Meta error objects with transient or non-publishing codes, an allowlisted
+  // code with the wrong status or subcode, a 5xx, a non-Meta 4xx, a timeout
+  // and a network error.
+  const metaError = (status: number, code: number, subcode?: number) => ({
+    status,
+    body: { error: { message: `Something went wrong ${FAKE_TOKEN}`, code, ...(subcode !== undefined ? { error_subcode: subcode } : {}) } },
+  });
   for (const publish of [
-    { status: 500, body: { error: { message: `Service unavailable ${FAKE_TOKEN}`, code: 2 } } },
+    metaError(400, 1),
+    metaError(400, 2),
+    metaError(400, -1, 2207001),
+    metaError(400, -2, 2207003),
+    metaError(400, 24, 2207008),
+    metaError(400, 4),
+    metaError(400, 190),
+    metaError(400, 9007),
+    metaError(403, 9007, 2207027),
+    metaError(500, 9007, 2207027),
+    metaError(500, 2),
     { status: 400, body: "<html>Bad request</html>" },
     () => {
       throw timeoutError();
@@ -596,17 +614,68 @@ test("a publish with an unknown outcome is never sent again, by a retry or a lat
       throw new TypeError("fetch failed: socket hang up");
     },
   ] as Array<Reply | (() => Reply)>) {
+    const label = typeof publish === "function" ? String(publish) : JSON.stringify(publish).slice(0, 80);
     const h = await harness(reelRoute({ statuses: ["IN_PROGRESS", "FINISHED"], publish }));
     await h.call("instagram_reel_create", { video_url: VIDEO_URL });
     const r1 = await h.call("instagram_publish_reel", { container_id: CONTAINER_ID });
-    assert.match(r1.json.error, /Publish outcome unknown/);
+    assert.match(r1.json.error, /Publish outcome unknown/, label);
     assert.match(r1.json.error, /Check instagram_reel_status or instagram_recent_media/);
     assert.ok(!r1.text.includes(FAKE_TOKEN));
     assert.equal(publishes(r1.calls).length, 1);
     const r2 = await h.call("instagram_publish_reel", { container_id: CONTAINER_ID });
-    assert.match(r2.json.error, /already sent .* outcome is unknown.*never sends a second publish request/);
+    assert.match(r2.json.error, /already sent .* outcome is unknown/, label);
     assert.equal(r2.calls.length, 0);
-    assert.equal(records(h.dir)[0].publish.outcome, "unknown");
+    // A status check right away cannot confirm that nothing was published.
+    const st = await h.call("instagram_reel_status", { container_id: CONTAINER_ID });
+    assert.match(st.json.publish_outcome, /outcome is unknown. Check again once 5 minutes have passed/);
+    const r3 = await h.call("instagram_publish_reel", { container_id: CONTAINER_ID });
+    assert.equal(publishes(r3.calls).length, 0, label);
+    assert.equal(outcome(h.dir), "unknown");
+    await h.close();
+  }
+});
+
+test("instagram_reel_status settles an unknown publish: PUBLISHED records it as published; FINISHED after the settle time reopens publishing", async () => {
+  const wall = { now: NOW };
+  const later = () => new Date(NOW.getTime() + PUBLISH_SETTLE_MS);
+  {
+    let statuses = ["FINISHED"];
+    const route = reelRoute({ publish: () => { throw timeoutError(); } });
+    const h = await harness(
+      (u, c) => (c.method === "GET" && u.pathname === CONTAINER_PATH ? { body: { status_code: statuses[0], id: CONTAINER_ID } } : route(u, c)),
+      tokenDir(),
+      { wall }
+    );
+    await h.call("instagram_reel_create", { video_url: VIDEO_URL });
+    await h.call("instagram_publish_reel", { container_id: CONTAINER_ID });
+    statuses = ["PUBLISHED"];
+    const st = await h.call("instagram_reel_status", { container_id: CONTAINER_ID });
+    assert.match(st.json.publish_outcome, /recorded it as published/);
+    assert.equal(st.json.recorded.publish.outcome, "published");
+    statuses = ["FINISHED"];
+    const again = await h.call("instagram_publish_reel", { container_id: CONTAINER_ID });
+    assert.match(again.json.error, /already published/);
+    assert.equal(again.calls.length, 0);
+    await h.close();
+  }
+  {
+    wall.now = NOW;
+    let sent = 0;
+    const h = await harness(reelRoute({ statuses: ["FINISHED"], publish: () => { if (sent++ === 0) throw timeoutError(); return { body: { id: MEDIA_ID } }; } }), tokenDir(), { wall });
+    await h.call("instagram_reel_create", { video_url: VIDEO_URL });
+    await h.call("instagram_publish_reel", { container_id: CONTAINER_ID });
+    wall.now = new Date(later().getTime() - 1000);
+    const early = await h.call("instagram_reel_status", { container_id: CONTAINER_ID });
+    assert.match(early.json.publish_outcome, /Check again once/);
+    assert.equal(outcome(h.dir), "unknown");
+    wall.now = later();
+    const st = await h.call("instagram_reel_status", { container_id: CONTAINER_ID });
+    assert.match(st.json.publish_outcome, /published nothing/);
+    assert.equal(st.json.recorded.publish.outcome, "not published");
+    const p = await h.call("instagram_publish_reel", { container_id: CONTAINER_ID });
+    assert.equal(p.isError, false, p.text);
+    assert.equal(publishes(p.calls).length, 1);
+    assert.equal(sent, 2);
     await h.close();
   }
 });
@@ -624,7 +693,7 @@ test("instagram_publish_reel: a cancel before the publish request sends nothing 
   assert.equal(r.isError, true);
   assert.match(r.json.error, /canceled.*not published \(last status FINISHED\)/);
   assert.equal(publishes(r.calls).length, 0);
-  assert.equal(records(h.dir)[0].publish, undefined);
+  assert.equal(outcome(h.dir), undefined);
   await h.close();
 
   const slow = await harness(reelRoute({ statuses: ["IN_PROGRESS", "FINISHED"], publish: () => { throw timeoutError(); } }));
@@ -693,7 +762,7 @@ test("dry_run on every Reel and comment tool runs the checks, sends nothing, and
   assert.equal(pub.isError, false, pub.text);
   assert.equal(pub.calls.length, 0);
   assert.deepEqual(pub.json.requests.map((r: any) => `${r.method} ${r.path}`), [`GET ${CONTAINER_PATH}`, `POST ${PUBLISH_PATH}`, `GET /${V}/{media-id}`]);
-  assert.equal(records(real.dir)[0].publish, undefined, "a publish dry run records nothing");
+  assert.equal(outcome(real.dir), undefined, "a publish dry run records nothing");
   const unknown = await real.call("instagram_publish_reel", { container_id: "17900000000000999", dry_run: true });
   assert.match(unknown.json.error, /has no record on this server/);
   const comment = await real.call("instagram_post_comment", { media_id: MEDIA_ID, message: "First!", dry_run: true });
@@ -875,23 +944,24 @@ test("rupload's debug_info error is readable and redacted, and a rejected upload
   }
 });
 
-test("an unreadable record file stops Reel writes before anything is sent, and a dry run refuses the same way", async () => {
+test("an unreadable record stops that container's upload and publish before anything is sent; the list names it", async () => {
   const { path } = videoFile();
   const h = await harness(reelRoute());
-  writeFileSync(reelRecordsPath(h.dir, "test"), "{not json");
+  mkdirSync(reelRecordDir(h.dir, "test"), { recursive: true });
+  writeFileSync(join(reelRecordDir(h.dir, "test"), `${CONTAINER_ID}.json`), "{not json");
   for (const [tool, args] of [
-    ["instagram_reel_create", { video_url: VIDEO_URL }],
-    ["instagram_reel_create", { video_path: path }],
     ["instagram_reel_upload", { container_id: CONTAINER_ID, video_path: path }],
     ["instagram_publish_reel", { container_id: CONTAINER_ID }],
   ] as Array<[string, Record<string, unknown>]>) {
     for (const dry_run of [false, true]) {
       const r = await h.call(tool, { ...args, dry_run });
       assert.equal(r.isError, true, `${tool} dry_run=${dry_run}`);
-      assert.match(r.json.error, /Could not read the Reel record file/);
+      assert.match(r.json.error, /Could not read the Reel record/);
       assert.equal(r.calls.length, 0);
     }
   }
+  const list = await h.call("instagram_reel_status");
+  assert.deepEqual(list.json.unreadable_records, [`${CONTAINER_ID}.json`]);
   await h.close();
 });
 
@@ -936,7 +1006,7 @@ test("an upload reply arriving after another server published the container keep
   await createP;
   const [rec] = records(a.dir);
   assert.equal(rec.upload, "complete");
-  assert.equal(rec.publish?.outcome, "published", "the upload's write kept the publish record");
+  assert.equal(outcome(a.dir), "published", "the upload's write kept the publish record");
   for (const h of [a, b]) {
     const p2 = await h.call("instagram_publish_reel", { container_id: CONTAINER_ID });
     assert.equal(p2.isError, true);
@@ -964,11 +1034,10 @@ test("instagram_publish_reel refuses a container whose upload is still running o
   await h.close();
 });
 
-test("a media_publish that Meta refuses is recorded as rejected with Meta's code, and a later publish sends exactly one more request", async () => {
+test("a media_publish refusal on the allowlist is recorded as refused with Meta's code, and a later publish sends exactly one more request", async () => {
   for (const [refusal, code] of [
     [{ status: 400, body: { error: { message: "Media ID is not available", code: 9007, error_subcode: 2207027 } } }, 9007],
-    [{ status: 400, body: { error: { message: "Application request limit reached", code: 4 } } }, 4],
-    [{ status: 400, body: { error: { message: "Error validating access token", code: 190 } } }, 190],
+    [{ status: 400, body: { error: { message: "The maximum number of posts was reached", code: 9, error_subcode: 2207042 } } }, 9],
   ] as Array<[Reply, number]>) {
     let sent = 0;
     const h = await harness(reelRoute({ statuses: ["FINISHED"], publish: () => (sent++ === 0 ? refusal : { body: { id: MEDIA_ID } }) }));
@@ -977,17 +1046,16 @@ test("a media_publish that Meta refuses is recorded as rejected with Meta's code
     assert.equal(p1.isError, true);
     assert.match(p1.json.error, new RegExp(`Meta refused the media_publish request for container ${CONTAINER_ID}, so nothing was published`));
     assert.match(p1.json.error, new RegExp(`code ${code}`));
-    if (code === 190) assert.match(p1.json.error, /Then run: /);
     assert.equal(publishes(p1.calls).length, 1);
-    const rec = records(h.dir)[0];
-    assert.equal(rec.publish.outcome, "rejected");
-    assert.equal(rec.publish.error_code, code);
+    const summary = publishSummary(store(h.dir).get(CONTAINER_ID)!.publish)!;
+    assert.equal(summary.outcome, "refused");
+    assert.equal(summary.error_code, code);
     const s = await h.call("instagram_reel_status", { container_id: CONTAINER_ID });
     assert.match(s.json.meaning, /Ready to publish/);
     const p2 = await h.call("instagram_publish_reel", { container_id: CONTAINER_ID });
     assert.equal(p2.isError, false, p2.text);
     assert.equal(publishes(p2.calls).length, 1);
-    assert.equal(records(h.dir)[0].publish.outcome, "published");
+    assert.equal(outcome(h.dir), "published");
     const p3 = await h.call("instagram_publish_reel", { container_id: CONTAINER_ID });
     assert.match(p3.json.error, /already published/);
     assert.equal(p3.calls.length, 0);
@@ -1055,6 +1123,65 @@ test("the upload's timeout counts the time spent reading the file", async () => 
   const r = await h.call("instagram_reel_create", { video_path: path });
   assert.match(r.json.error, /no response within 22s/);
   assert.equal(r.json.upload_time_s, 22);
+  await h.close();
+});
+
+// Fails the test instead of hanging when a call does not settle in time.
+function within<T>(ms: number, p: Promise<T>): Promise<T> {
+  let t: NodeJS.Timeout;
+  return Promise.race([p, new Promise<T>((_, reject) => (t = setTimeout(() => reject(new Error(`no result within ${ms} ms`)), ms)))]).finally(() => clearTimeout(t));
+}
+
+test("a file read that stalls ends with the call's time: the result arrives on time, the read is aborted and nothing is uploaded", async () => {
+  const { path } = videoFile(5000);
+  const clock = { now: 0 };
+  let readSignal: AbortSignal | undefined;
+  const route = reelRoute();
+  const h = await harness(
+    (u, c) => {
+      // The create takes most of the call: 2.5 s are left for the read.
+      if (c.method === "POST" && u.pathname === MEDIA_PATH) clock.now += 39_500;
+      return route(u, c);
+    },
+    tokenDir(),
+    {
+      clock,
+      // A read stuck in the file system: it never settles and ignores its signal.
+      readVideo: (_p, s) => {
+        readSignal = s;
+        return new Promise(() => {});
+      },
+    }
+  );
+  const started = Date.now();
+  const r = await within(6_000, h.call("instagram_reel_create", { video_path: path }));
+  const took = Date.now() - started;
+  assert.ok(took >= 2_400 && took < 4_500, `took ${took} ms`);
+  assert.equal(r.isError, true);
+  assert.match(r.json.error, /time ran out while the video file was being read/);
+  assert.equal(r.json.container_id, CONTAINER_ID);
+  assert.equal(readSignal?.aborted, true);
+  assert.equal(uploads(r.calls).length, 0);
+  await h.close();
+});
+
+test("a cancel stops a stalled file read at once: the result says so, the read is aborted and nothing is uploaded", async () => {
+  const { path } = videoFile(5000);
+  const ac = new AbortController();
+  let readSignal: AbortSignal | undefined;
+  const h = await harness(reelRoute(), tokenDir(), {
+    readVideo: (_p, s) => {
+      readSignal = s;
+      setTimeout(() => ac.abort(), 50);
+      return new Promise(() => {});
+    },
+  });
+  const started = Date.now();
+  const r = await within(3_000, h.direct("instagram_reel_create", { video_path: path }, ac.signal));
+  assert.ok(Date.now() - started < 1_000);
+  assert.match(r.json.error, /canceled while the video file was being read/);
+  assert.equal(readSignal?.aborted, true);
+  assert.equal(uploads(r.calls).length, 0);
   await h.close();
 });
 
@@ -1134,87 +1261,178 @@ test("text from Meta is redacted before it is cut, so a token across the cut lea
   await st.close();
 });
 
-// Runs `count` record updates in a separate node process, starting at
-// wall-clock time `goAt` so two processes contend for the record file.
-const CHILD = `
-const [mod, file, mode, tag, count, goAt, now] = process.argv.slice(1);
-const { ReelRecords } = await import(mod);
-const records = new ReelRecords(file, () => new Date(now));
-while (Date.now() < Number(goAt)) {}
-const wins = [];
-for (let i = 0; i < Number(count); i++) {
-  if (mode === "merge") {
-    await records.add({ container_id: tag + i, account_id: "1", created_at: now, source: "url" }, 10000);
-    await records.update("shared", (c) => ({ upload_timeouts: (c.upload_timeouts ?? 0) + 1 }), 10000);
-  } else {
-    try {
-      await records.update("c" + i, (c) => {
-        if (c.publish) throw new Error("already sent");
-        return { publish: { sent_at: now, outcome: "unknown", media_id: tag } };
-      }, 10000);
-      wins.push(i);
-    } catch (e) {
-      if (e.message !== "already sent") throw e;
+// Server processes for the cross-process tests: each child runs the real
+// server against a fake fetch and the shared token directory. Requests are
+// stubbed; every media_publish a child sends is appended (one line, O_APPEND)
+// to a shared log, so the parent counts sends across all processes.
+const PUBLISH_CHILD = `
+const [serverMod, testingMod, dir, log, mode, ids, rounds, goAt, now] = process.argv.slice(1);
+const { createServer } = await import(serverMod);
+const { fakeFetch } = await import(testingMod);
+const { appendFileSync, readFileSync } = await import("node:fs");
+const sendsOf = (id) => readFileSync(log, "utf-8").split("\\n").filter((l) => l === id).length;
+const { fetch } = fakeFetch((u, c) => {
+  const id = c.form?.get("creation_id");
+  if (c.method === "POST" && u.pathname.endsWith("/media_publish")) {
+    appendFileSync(log, id + "\\n");
+    if (mode === "refused-once" && sendsOf(id) === 1) return { status: 400, body: { error: { message: "Media ID is not available", code: 9007, error_subcode: 2207027 } } };
+    if (mode === "transient") {
+      const n = Number(id.slice(-1)) % 4;
+      if (n === 0) return { status: 400, body: { error: { message: "transient", code: 2 } } };
+      if (n === 1) return { status: 400, body: { error: { message: "unknown", code: -1, error_subcode: 2207001 } } };
+      if (n === 2) return { status: 500, body: { error: { message: "fail", code: 1 } } };
+      throw Object.assign(new Error("timed out"), { name: "TimeoutError" });
     }
+    return { body: { id: "18000000000000199" } };
   }
+  if (c.method === "GET" && u.pathname.startsWith("/v27.0/179")) return { body: { status_code: "FINISHED" } };
+  if (c.method === "GET") return { body: { id: "18000000000000199" } };
+  return undefined;
+});
+const server = createServer({ slug: "test", tokenDir: dir, apiVersion: "v27.0", fetch, now: () => new Date(now), sleep: async () => {} });
+const publish = server._registeredTools.instagram_publish_reel.handler;
+while (Date.now() < Number(goAt)) {}
+for (let r = 0; r < Number(rounds); r++) {
+  for (const id of ids.split(",")) await publish({ container_id: id }, { signal: new AbortController().signal });
 }
-process.stdout.write(JSON.stringify(wins));
 `;
 
-function runRecordProcess(file: string, mode: "merge" | "publish", tag: string, count: number, goAt: number): Promise<number[]> {
-  const mod = new URL("./reels.js", import.meta.url).href;
+function runChild(script: string, args: string[]): Promise<string> {
   return new Promise((resolve, reject) => {
-    execFile(process.execPath, ["--input-type=module", "-e", CHILD, mod, file, mode, tag, String(count), String(goAt), NOW.toISOString()], (err, stdout, stderr) =>
-      err ? reject(new Error(`${err.message}\n${stderr}`)) : resolve(JSON.parse(stdout))
+    execFile(process.execPath, ["--input-type=module", "-e", script, ...args], (err, stdout, stderr) =>
+      err ? reject(new Error(`${err.message}\n${stderr}`)) : resolve(stdout)
     );
   });
 }
 
-function seedRecords(ids: string[]): string {
-  const dir = join(root, `p${n++}`);
-  mkdirSync(dir, { recursive: true });
-  const file = reelRecordsPath(dir, "test");
-  writeFileSync(file, JSON.stringify({ reels: ids.map((id) => ({ container_id: id, account_id: "1", created_at: NOW.toISOString(), source: "url" })) }));
-  return file;
+// Creates a token directory with recorded url containers `ids`.
+function seedContainers(ids: string[]): string {
+  const dir = tokenDir();
+  const st = store(dir);
+  for (const id of ids) st.add({ container_id: id, account_id: FAKE_USER_ID, created_at: NOW.toISOString(), source: "url" });
+  return dir;
 }
 
-test("two server processes writing the record file at once lose no record and no field", async () => {
-  const file = seedRecords(["shared"]);
-  const goAt = Date.now() + 300;
-  await Promise.all([runRecordProcess(file, "merge", "a", 40, goAt), runRecordProcess(file, "merge", "b", 40, goAt)]);
-  const all = JSON.parse(readFileSync(file, "utf-8")).reels;
-  assert.equal(all.length, 81);
-  assert.equal(all.find((r: any) => r.container_id === "shared").upload_timeouts, 80);
+async function racePublishes(mode: "ok" | "transient" | "refused-once", processes: number, rounds: number) {
+  const ids = Array.from({ length: 12 }, (_, i) => `1790000000000${String(1000 + i)}`);
+  const dir = seedContainers(ids);
+  const log = join(dir, "sends.log");
+  writeFileSync(log, "");
+  const goAt = Date.now() + 500;
+  const mods = [new URL("./server.js", import.meta.url).href, new URL("./testing.js", import.meta.url).href];
+  await Promise.all(
+    Array.from({ length: processes }, () => runChild(PUBLISH_CHILD, [...mods, dir, log, mode, ids.join(","), String(rounds), String(goAt), NOW.toISOString()]))
+  );
+  const sends = readFileSync(log, "utf-8").split("\n").filter(Boolean);
+  return { dir, ids, count: (id: string) => sends.filter((l) => l === id).length };
+}
+
+test("across concurrent server processes, media_publish is sent once per container", async () => {
+  const { dir, ids, count } = await racePublishes("ok", 4, 3);
+  for (const id of ids) {
+    assert.equal(count(id), 1, id);
+    assert.equal(outcome(dir, id), "published");
+  }
 });
 
-test("two server processes racing to mark the same containers as sent for publishing: exactly one wins each", async () => {
-  const ids = Array.from({ length: 30 }, (_, i) => `c${i}`);
-  const file = seedRecords(ids);
-  const goAt = Date.now() + 300;
-  const [a, b] = await Promise.all([runRecordProcess(file, "publish", "a", 30, goAt), runRecordProcess(file, "publish", "b", 30, goAt)]);
-  assert.deepEqual([...a, ...b].sort((x, y) => x - y), ids.map((_, i) => i), "every container was marked once");
-  const all = JSON.parse(readFileSync(file, "utf-8")).reels;
-  for (const i of a) assert.equal(all.find((r: any) => r.container_id === `c${i}`).publish.media_id, "a");
-  for (const i of b) assert.equal(all.find((r: any) => r.container_id === `c${i}`).publish.media_id, "b");
+test("across concurrent server processes, transient errors, 5xx and timeouts never lead to a second media_publish", async () => {
+  const { dir, ids, count } = await racePublishes("transient", 4, 3);
+  for (const id of ids) {
+    assert.equal(count(id), 1, id);
+    assert.equal(outcome(dir, id), "unknown");
+  }
 });
 
-test("a record lock left by a dead process is recovered after its age limit; a live one makes a write wait, then fail, writing nothing", async () => {
-  const file = seedRecords(["c0"]);
-  const records = new ReelRecords(file, () => NOW);
-  const lock = `${file}.lock`;
-  writeFileSync(lock, "a process that died");
-  const old = new Date(Date.now() - RECORD_LOCK_STALE_MS - 5_000);
-  utimesSync(lock, old, old);
-  await records.update("c0", () => ({ upload: "complete" }));
-  assert.equal(records.get("c0")?.upload, "complete");
-  assert.throws(() => statSync(lock), /ENOENT/, "the lock is released after the write");
+test("across concurrent server processes, an allowlisted refusal allows exactly one more media_publish", async () => {
+  const { dir, ids, count } = await racePublishes("refused-once", 4, 3);
+  for (const id of ids) {
+    assert.equal(count(id), 2, id);
+    assert.equal(outcome(dir, id), "published");
+  }
+});
 
-  writeFileSync(lock, "a live process");
-  const started = Date.now();
-  await assert.rejects(records.update("c0", () => ({ upload: "incomplete" }), 100), /locked by another process/);
-  assert.ok(Date.now() - started >= 100);
-  assert.equal(records.get("c0")?.upload, "complete");
-  assert.equal(readFileSync(lock, "utf-8"), "a live process", "another process's lock is left alone");
+// Each child works on its own containers: records them, then repeatedly
+// changes their records and markers while reading the whole directory.
+const RECORD_CHILD = `
+const [mod, dir, tag, ids, rounds, now] = process.argv.slice(1);
+const { ReelRecords } = await import(mod);
+const st = new ReelRecords(dir, () => new Date(now));
+const mine = ids.split(",");
+for (const id of mine) st.add({ container_id: id, account_id: tag, created_at: now, source: "file", video_path: "/v/" + tag, file_size: 1, file_mtime_ms: 1, upload: "not started" });
+for (let r = 0; r < Number(rounds); r++) {
+  for (const id of mine) {
+    st.update(id, (c) => ({ upload: "incomplete", upload_timeouts: (c.upload_timeouts ?? 0) + 1 }));
+    const n = st.beginPublish(id, now);
+    st.closeAttempt(id, n, { reason: "refused", at: now });
+  }
+  const { unreadable } = st.all();
+  if (unreadable.length) throw new Error("unreadable: " + unreadable.join(","));
+}
+for (const id of mine) st.markUploaded(id);
+`;
+
+test("two server processes working on different containers neither alter nor lose each other's records; no shared file or lock file exists", async () => {
+  const dir = reelRecordDir(join(root, `t${n++}`), "test");
+  const a = Array.from({ length: 10 }, (_, i) => `17900000000${2000 + i}`);
+  const b = Array.from({ length: 10 }, (_, i) => `17900000000${3000 + i}`);
+  const mod = new URL("./reels.js", import.meta.url).href;
+  await Promise.all([
+    runChild(RECORD_CHILD, [mod, dir, "a", a.join(","), "25", NOW.toISOString()]),
+    runChild(RECORD_CHILD, [mod, dir, "b", b.join(","), "25", NOW.toISOString()]),
+  ]);
+  const st = new ReelRecords(dir, () => NOW);
+  const { reels, unreadable } = st.all();
+  assert.deepEqual(unreadable, []);
+  assert.equal(reels.length, 20);
+  for (const [tag, ids] of [["a", a], ["b", b]] as const) {
+    for (const id of ids) {
+      const v = st.get(id)!;
+      assert.equal(v.account_id, tag, id);
+      assert.equal(v.video_path, `/v/${tag}`, id);
+      assert.equal(v.upload_timeouts, 25, id);
+      assert.equal(v.upload, "complete", id);
+      assert.equal(v.publish.attempt?.n, 25, id);
+    }
+  }
+  for (const name of readdirSync(dir)) {
+    assert.match(name, /^\d+\.(json|uploaded|published|publish-\d+(\.closed)?)$/, `only per-container files: ${name}`);
+  }
+  assert.equal(statSync(dir).mode & 0o777, 0o700);
+  assert.equal(statSync(join(dir, `${a[0]}.json`)).mode & 0o777, 0o600);
+  assert.equal(statSync(join(dir, `${a[0]}.publish-1`)).mode & 0o777, 0o600);
+});
+
+test("a container id that is not a plain numeric id can name no file outside the record directory", () => {
+  const base = join(root, `t${n++}`);
+  const dir = reelRecordDir(base, "test");
+  const st = new ReelRecords(dir, () => NOW);
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(base, "outside.json"), JSON.stringify({ container_id: "../outside", account_id: "1", created_at: NOW.toISOString(), source: "url" }));
+  const bad = ["../outside", "..", "1/../../outside", "/tmp/x", "1.json", "", "12a", "1\0", " 1", "1".repeat(31)];
+  for (const id of bad) {
+    const rec = { container_id: id, account_id: "1", created_at: NOW.toISOString(), source: "url" as const };
+    assert.throws(() => st.add(rec), /not a numeric container id/, JSON.stringify(id));
+    assert.throws(() => st.get(id), /not a numeric container id/, JSON.stringify(id));
+    assert.throws(() => st.update(id, () => ({})), /not a numeric container id/, JSON.stringify(id));
+    assert.throws(() => st.beginPublish(id, NOW.toISOString()), /not a numeric container id/, JSON.stringify(id));
+    assert.throws(() => st.markPublished(id), /not a numeric container id/, JSON.stringify(id));
+    assert.throws(() => st.markUploaded(id), /not a numeric container id/, JSON.stringify(id));
+    assert.throws(() => st.closeAttempt(id, 1, { reason: "refused", at: "" }), /not a numeric container id/, JSON.stringify(id));
+  }
+  assert.deepEqual(readdirSync(base).sort(), ["instagram-test-reels", "outside.json"]);
+  assert.deepEqual(readdirSync(dir), []);
+});
+
+test("records expire per container after 7 days, removing all of that container's files and no other's", () => {
+  const dir = reelRecordDir(join(root, `t${n++}`), "test");
+  const old = new ReelRecords(dir, () => new Date(NOW.getTime() - 8 * DAY));
+  old.add({ container_id: "1", account_id: "1", created_at: new Date(NOW.getTime() - 8 * DAY).toISOString(), source: "url" });
+  old.beginPublish("1", NOW.toISOString());
+  const st = new ReelRecords(dir, () => NOW);
+  st.add({ container_id: "11", account_id: "1", created_at: NOW.toISOString(), source: "url" });
+  st.markPublished("11");
+  assert.equal(st.get("1"), undefined);
+  assert.deepEqual(readdirSync(dir).sort(), ["11.json", "11.published"]);
 });
 
 test("every request went to graph.facebook.com or rupload.facebook.com with redirects refused and a timeout; the token went only to those two hosts; no output held it", () => {

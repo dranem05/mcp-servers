@@ -34,11 +34,11 @@ aborted. Tool errors come back flagged `isError`.
 | `instagram_publish_story` | **Posts publicly.** Publishes one JPEG as a Story. Params: `image_url`, `dry_run` (optional, default false). No caption or alt text; passing either is refused. See [Publishing](#publishing). |
 | `instagram_reel_create` | Starts a Reel; does not publish. Creates a Reel container from a local file (`video_path`, uploaded by this server) or a public `video_url`. Params: one of `video_path` / `video_url`, `caption`, `cover_url`, `thumb_offset` (ms), `share_to_feed`, `dry_run`. Returns the container id, whether the upload finished, and its status. See [Reels](#reels). |
 | `instagram_reel_upload` | Continues a local-file upload that did not finish. Params: `container_id`, `video_path` (the same, unchanged file), `offset` (optional, default 0), `dry_run`. |
-| `instagram_reel_status` | Read-only. A Reel container's `status_code` and what to do next, plus this server's record of it. Params: `container_id`; omit it to list the containers this server created for the account in the last 7 days. |
+| `instagram_reel_status` | Reads a Reel container's `status_code` and says what to do next, plus this server's record of it; settles a publish whose outcome was unknown (see [Reels](#reels)). Sends nothing that changes anything at Meta. Params: `container_id`; omit it to list the containers this server created for the account in the last 7 days. |
 | `instagram_publish_reel` | **Posts publicly.** Publishes a Reel container that Meta reports `FINISHED`, once. Params: `container_id`, `dry_run`. |
 | `instagram_post_comment` | **Posts publicly.** One comment on the account's own post or Reel (for example a first comment). Params: `media_id`, `message`, `dry_run`. |
 
-The first seven tools and `instagram_reel_status` only read. The publish
+The first seven tools and `instagram_reel_status` only read from Meta. The publish
 and comment tools post to the account and cannot be undone through this
 server.
 
@@ -376,42 +376,67 @@ the first byte being sent, but not, for Instagram containers, how to read
 how much of an interrupted upload it kept, so the default (0) resends the
 whole file.
 
-The file is read without blocking the server, and a cancel stops the
-read. One Reel upload runs at a time per server, since an upload holds the
+The file is read without blocking the server, within the time the
+upload would have: a read that takes longer (for example a file a cloud
+drive must download first) ends the call with `upload: not started` on
+time, and a cancel ends the read at once. One Reel upload runs at a time per server, since an upload holds the
 whole file in memory; a second is refused until the first ends.
 
 ### Records, and what a retry can do
 
-Every container is recorded in
-`~/.config/instagram-mcp/instagram-<slug>-reels.json` (mode 0600, kept 7
-days) before anything more is sent for it: account id, when, from a file
-or URL, whether the upload finished, and whether a publish was sent.
-Several server processes (one per session) may share the file: every
-change holds a lock file (`.lock` next to it, created exclusively) and is
-merged into the records as they are at that moment, so no process drops
-another's record or field. A lock older than 10 seconds is taken to be
-left by a process that died, and removed.
+Every container is recorded in the directory
+`~/.config/instagram-mcp/instagram-<slug>-reels/` (mode 0700) before
+anything more is sent for it, one set of files per container, each mode
+0600:
+
+| File | Meaning |
+|---|---|
+| `<id>.json` | Account id, when, from a file or URL, the file's size and modification time, upload progress. Created exclusively; changed only by writing a temp file and renaming it over this one. |
+| `<id>.uploaded` | Meta confirmed the whole upload. |
+| `<id>.publish-<n>` | Publish attempt `n` was sent (`n` counts from 1). |
+| `<id>.publish-<n>.closed` | Attempt `n` is known to have published nothing, and why. |
+| `<id>.published` | The container was published (with the media id when known). |
+
+Every marker is created exclusively and never changed. The container id
+must be a plain number, so it cannot name a file outside the directory.
+There is no shared file and no lock: server processes (one per session)
+working on different containers never touch the same file. A container's
+files are removed 7 days after it was created.
 
 - **After a timeout or cancel** the client may never see a result.
   `instagram_reel_status` with no `container_id` lists the recorded
-  containers, so a created container can always be found. A create that
-  fails without a reply from Meta may have made a container whose id is
-  unknown; it is never published by this server and Meta expires it
-  after 24 hours.
+  containers (and names any record file it cannot read), so a created
+  container can always be found. A create that fails without a reply from
+  Meta may have made a container whose id is unknown; it is never
+  published by this server and Meta expires it after 24 hours.
 - **Publishing refuses**, saying which: a container with no record here,
-  one created on another account, one already published, one whose
-  publish request was sent with an unknown outcome, one whose upload is
-  still running on this server, and one whose status is not `FINISHED`.
-  The check and the "sent" mark are one locked step before `media_publish`
-  is sent, so no retry, later call or other process sends a second one for
-  that container. When Meta answers `media_publish` with its own error
-  (an HTTP 4xx with Meta's error object and code, such as 9007 not ready,
-  a rate limit or 190 expired token), nothing was published: the record
-  says `rejected` with Meta's code, and the container can be published
-  again. A 5xx, any other reply, a timeout or a network error leaves the
-  outcome unknown, and the container stays blocked.
-  An unreadable record file stops creating and publishing until it is
-  fixed or removed.
+  one created on another account, one already published, one with a
+  publish attempt whose outcome is unknown, one whose upload is still
+  running on this server, and one whose status is not `FINISHED`.
+  Before `media_publish` is sent, the next attempt's marker is created
+  exclusively; whichever call or process creates it is the only one that
+  sends, and no later attempt is made until that one is closed. So across
+  any number of processes, `media_publish` is sent at most once per
+  container unless Meta definitely refused the earlier request.
+- **Definitely refused** means Meta's reply matches one of these, which
+  its [content-publishing error
+  codes](https://developers.facebook.com/docs/instagram-platform/instagram-graph-api/reference/error-codes)
+  describe as publishing nothing:
+
+  | HTTP | Code | Subcode | Meaning |
+  |---|---|---|---|
+  | 400 | 9007 | 2207027 | The media is not ready to be published. |
+  | 400 | 9 | 2207042 | The account reached its daily publishing limit. |
+
+  That closes the attempt, and the container can be published again.
+  Anything else (another code or subcode, including transient ones such
+  as 1, 2 or -1, a 5xx, a reply without Meta's error object, a timeout or
+  a network error) leaves the outcome unknown and the container blocked.
+- **Settling an unknown outcome:** call `instagram_reel_status` with the
+  `container_id`. If Meta reports `PUBLISHED`, the container is recorded
+  as published. If it still reports `FINISHED` 5 minutes or more after the
+  request was sent, nothing was published: the attempt is closed and the
+  container can be published again. Before then it says when to check.
 - **One upload, one publish and one comment at a time** per server.
 
 ### Comments
@@ -502,9 +527,10 @@ follows, `NON_FOLLOWER` is unfollows).
   header for a Unified login token; whether a resend from offset 0 after
   an interrupted upload is accepted; Meta's reply shapes for the upload
   and for an upload error; the `status` field's text; that comment
-  `owner` is returned; the comment length limit; and that a 4xx reply
-  with Meta's error object to `media_publish` always means nothing was
-  published.
+  `owner` is returned; the comment length limit; that the two allowlisted
+  refusals arrive with those codes and subcodes; and that a container
+  still `FINISHED` 5 minutes after a `media_publish` without a reply was
+  not published.
 
 ## Development
 
@@ -524,8 +550,10 @@ one call, timeouts cut to the call's time including the file read, a
 cancel during the read or the upload, timeout messages, one upload at a
 time, a network error mid-upload and continuing, every container status,
 refusing unfinished, foreign and already-published containers, a refused
-publish that may be retried, the record file shared by two real
-processes, host pinning), comments, and
+publish that may be retried only after an allowlisted refusal, a file read
+that stalls or is canceled, container ids that try to leave the record
+directory, and real concurrent server processes publishing the same
+containers and recording different ones, host pinning), comments, and
 that the token never appears in any tool output, error or
 `save-token` output. One test collects every request made by every tool
 in the suite and checks that each went to `https://graph.facebook.com`,
