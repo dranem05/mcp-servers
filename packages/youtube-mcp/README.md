@@ -125,7 +125,13 @@ itself, rejecting a write to a resource the channel does not own.
   timeout, a dropped connection or a cancel is resumed from the right
   byte), then sends the rest. Up to 3 consecutive failures (no response, or
   HTTP 500/502/503/504) are retried within a call from Google's reported
-  position; after that the call stops and the next one resumes.
+  position; after that the call stops and the next one resumes. A chunk
+  still in flight when the call's time runs out is aborted. Whether Google
+  keeps the part of an aborted chunk it had already received is not
+  verified: if it does not, a chunk that never finishes within one call is
+  re-sent by every call and the upload makes no progress. On a slow link,
+  pass a smaller `chunkSizeMiB` so that each chunk finishes well within a
+  call.
 - **Every upload result says whether a video exists.** `videoCreated` is
   `true`, `false`, or `"unknown"`. It is `"unknown"` only when a request
   carrying the file's last byte went out and its answer was not read (a
@@ -139,10 +145,17 @@ itself, rejecting a write to a resource the channel does not own.
 - **No silent second upload.** `youtube_video_upload` refuses a file that
   has an upload in progress (continue or abandon it), and a file it already
   uploaded unless `upload_again: true`. Files are matched by real path
-  (symlinks resolved); a copy of the file at another path is not
-  recognized. `youtube_video_upload_continue` refuses if the file's size or
-  modification time changed since the upload began. One upload call runs
-  at a time per server.
+  (symlinks resolved) and by content (size plus a hash of the first and
+  last MiB), so a moved or copied file counts as the same; the refusal
+  names the recorded upload. `youtube_video_upload_continue` and
+  `youtube_video_upload_abandon` find the upload by path or content even if
+  the file has since moved, changed or gone, and when the last bytes were
+  already sent they ask Google for the outcome regardless; otherwise
+  continue refuses a file whose size, modification time or content changed
+  since the upload began. One upload call runs at a time per server, and
+  server processes sharing a state file (one per client session) lock it
+  for every update and mark an upload as claimed while a call runs it, so a
+  second process is refused rather than sending into the same session.
 - **The upload session address is a secret, kept on disk only.** Anyone
   holding a resumable session's address can write to that upload, so it is
   never returned in a result or error; results and errors also have the
@@ -167,9 +180,10 @@ itself, rejecting a write to a resource the channel does not own.
   numeric `categoryId`. `privacyStatus` and `selfDeclaredMadeForKids` are
   required, since YouTube would otherwise default a new upload to public.
   `publishAt` must be an ISO 8601 date-time with a timezone, at least 10
-  minutes ahead, with `privacyStatus: "private"`; it is sent in UTC. Once a
-  requested `publishAt` has passed, `youtube_video_upload_continue` sends no
-  more bytes, since finishing would publish the video at once. The video's
+  minutes ahead, with `privacyStatus: "private"`; it is sent in UTC. No
+  chunk is sent that could still be in flight at the requested `publishAt`
+  (checked before each chunk against that chunk's timeout), since an upload
+  finishing after it publishes the video at once. The video's
   content type comes from its extension (`application/octet-stream` when
   unknown). Uploads count against YouTube's separate upload quota (100 a
   day by default).
@@ -184,7 +198,8 @@ itself, rejecting a write to a resource the channel does not own.
   same language and name instead of inserting (400 units); the playlist
   tool lists the playlist for the video (1 unit) and reports the existing
   item instead of inserting (50 units). So when an insert's answer is lost,
-  calling again is safe. Caption files must be SubRip or WebVTT with timed
+  calling again is safe; when Google accepted an insert but its response
+  body could not be read, the result says so. Caption files must be SubRip or WebVTT with timed
   cues (the API no longer syncs untimed transcripts), valid UTF-8 and at
   most 20 MiB, detected by content; the track name is at most 150 bytes of
   UTF-8. A playlist `position` applies only to manually sorted playlists;
@@ -193,7 +208,10 @@ itself, rejecting a write to a resource the channel does not own.
   and `youtube_playlist_add` runs every check the real call runs (file,
   lengths, publish time, scopes, the upload record) and returns the
   requests that would be sent, without sending any or fetching a token.
-  On `youtube_video_upload_continue` it reports the recorded state.
+  On `youtube_video_upload_continue` it runs the same checks (file
+  changed, `publishAt`, another process running the upload) and reports
+  the recorded state and what the real call would do, including when it
+  would only ask Google for the upload's status.
 - **Unknown arguments are refused.** The upload, caption and playlist tools
   refuse any argument they do not define, so a misspelled one is never
   dropped while the write goes ahead.
