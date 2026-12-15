@@ -147,7 +147,9 @@ itself, rejecting a write to a resource the channel does not own.
   saying so: the session is kept, and `youtube_video_upload_continue` asks
   Google for the video again and reports its id; if the session has
   expired by then, find the video in the channel's uploads. Such an upload
-  counts as uploaded and is never retried by itself.
+  counts as uploaded and is never retried by itself; while its id can
+  still be read, a new upload of the content is refused even with
+  `upload_again: true`, so run `youtube_video_upload_continue` first.
 - **No silent second upload; uploads are identified by content.** A file's
   content fingerprint is its size plus a SHA-256 of its first and last MiB.
   Uploads are recorded and found by that fingerprint only; the path is
@@ -161,7 +163,10 @@ itself, rejecting a write to a resource the channel does not own.
   that is gone, or whose first or last MiB changed, is not: they return an
   error rather than guess. Continue also refuses a file whose modification
   time changed since the upload began, unless its last bytes were already
-  sent (then it only asks Google for the outcome). Fingerprinting reads
+  sent (then it only asks Google for the outcome). Within a call, the
+  file at the path is checked again after each chunk is read; if its size
+  or modification time changed, that chunk and the rest are not sent.
+  Fingerprinting reads
   the file asynchronously within the call's 45 s budget and stops on
   cancel.
 - **One record file per upload, no shared state file and no lock.**
@@ -173,12 +178,16 @@ itself, rejecting a write to a resource the channel does not own.
   upload and the others are refused. Only the process that owns a record
   rewrites it, by writing a temporary file and renaming it over the
   record, so processes uploading different content never touch each
-  other's files. A record names its owner (pid plus a random per-process
-  id). Another process that is still running is refused when it tries to
-  continue or abandon that upload; once the owner has exited (checked by
-  pid, not by time), the next caller takes the upload over, again by an
-  exclusive create. A pid reused by an unrelated process keeps the upload
-  refused until that process exits too. When content is uploaded again
+  other's files. A record names its owner (pid, a random per-process id,
+  and the process start time as `ps -o lstart=` reports it). Another
+  process that is still running is refused when it tries to continue or
+  abandon that upload; once the owner has exited (its pid is free, or
+  held by a process with a different start time), the next caller takes
+  the upload over, again by an exclusive create. When the owner's start
+  time cannot be compared (a record without one, or `ps` gave no answer
+  within 2 s) and its pid is in use, the upload stays refused, and the
+  refusal names the record file to remove by hand if the owner is known
+  to have exited. When content is uploaded again
   (after a failed or abandoned upload, or with `upload_again`), the new
   upload gets the next number `n`; earlier records, including those of
   earlier videos, are kept. Records are not pruned.

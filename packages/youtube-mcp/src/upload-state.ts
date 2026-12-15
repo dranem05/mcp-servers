@@ -1,3 +1,4 @@
+import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { chmod, link, mkdir, readdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -66,12 +67,48 @@ export interface StoredVideo {
 
 // The server process that runs an upload. `id` is random per process, so a
 // later process that happens to get the same pid is not taken for it.
+// `started` is the process's start time as `ps` reports it, which tells a
+// running process with that pid apart from an unrelated one that reuses
+// the pid; it is absent when it could not be read.
 export interface Owner {
   pid: number;
   id: string;
+  started?: string;
 }
 
 export const THIS_PROCESS: Owner = { pid: process.pid, id: randomUUID() };
+
+export const PROCESS_START_TIMEOUT_MS = 2_000;
+
+// The start time of process `pid` as `ps` prints it, or undefined when it
+// cannot be read (no such process, no `ps`, or no answer in time). The
+// locale and timezone are fixed so every server process prints the same
+// text for the same process.
+export function processStartTime(pid: number): Promise<string | undefined> {
+  return new Promise((resolve) => {
+    execFile(
+      "ps",
+      ["-o", "lstart=", "-p", String(pid)],
+      { timeout: PROCESS_START_TIMEOUT_MS, env: { ...process.env, LC_ALL: "C", TZ: "UTC" } },
+      (err, stdout) => {
+        const text = String(stdout ?? "").trim();
+        resolve(err || text === "" ? undefined : text);
+      }
+    );
+  });
+}
+
+let thisProcessStart: Promise<void> | undefined;
+
+// This process as the owner to write into a record, with its start time
+// once it has been read.
+export async function thisOwner(): Promise<Owner> {
+  thisProcessStart ??= processStartTime(process.pid).then((s) => {
+    if (s !== undefined) THIS_PROCESS.started = s;
+  });
+  await thisProcessStart;
+  return THIS_PROCESS;
+}
 
 export interface UploadRecord {
   // Random local id, for telling records apart; not a Google id.
@@ -105,17 +142,24 @@ export interface UploadRecord {
 }
 
 // Whether `owner` is a server process other than this one that is still
-// running. A process that exists but belongs to another user (EPERM) counts
-// as running. A pid reused by an unrelated process also counts as running,
-// which errs toward refusing rather than sending into a session twice.
-export function ownedByOtherLiveProcess(owner: Owner): boolean {
+// running: false when it is not, "running" when the process with its pid
+// is the same process instance, and "unverified" when a process with its
+// pid exists but whether it is the same instance cannot be told (the
+// record has no start time, or it could not be read). "unverified" errs
+// toward refusing rather than sending into a session twice. A process that
+// exists but belongs to another user (EPERM) is checked like any other.
+// The start time is only looked up for a pid that is in use.
+export async function ownedByOtherLiveProcess(owner: Owner): Promise<false | "running" | "unverified"> {
   if (owner.id === THIS_PROCESS.id) return false;
   try {
     process.kill(owner.pid, 0);
-    return true;
   } catch (e) {
-    return (e as NodeJS.ErrnoException).code === "EPERM";
+    if ((e as NodeJS.ErrnoException).code !== "EPERM") return false;
   }
+  if (owner.started === undefined) return "unverified";
+  const started = await processStartTime(owner.pid);
+  if (started === undefined) return "unverified";
+  return started === owner.started ? "running" : false;
 }
 
 // A record file as found on disk.
@@ -226,7 +270,7 @@ export class UploadStore {
   // Returns undefined when another process took it over, or started a new
   // upload of the same content, first.
   async takeOver(entry: StoredRecord): Promise<StoredRecord | undefined> {
-    const record: UploadRecord = { ...entry.record, owner: THIS_PROCESS };
+    const record: UploadRecord = { ...entry.record, owner: await thisOwner() };
     const taken = await this.create(record, entry.seq + 1);
     if (!taken) return undefined;
     await unlink(entry.path).catch(() => {});

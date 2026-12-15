@@ -4,7 +4,7 @@ import { spawn } from "node:child_process";
 import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { ownedByOtherLiveProcess, recordKey, THIS_PROCESS, UploadStore, type UploadRecord } from "./upload-state.js";
+import { ownedByOtherLiveProcess, processStartTime, recordKey, THIS_PROCESS, UploadStore, type UploadRecord } from "./upload-state.js";
 
 const dir = mkdtempSync(join(tmpdir(), "youtube-mcp-state-"));
 after(() => rmSync(dir, { recursive: true, force: true }));
@@ -85,11 +85,21 @@ test("a record that cannot be parsed is reported and left as it is", async () =>
   assert.equal(readFileSync(entry.path, "utf8"), "{not json");
 });
 
-test("ownership: this process is never 'another'; a running process is; an exited one is not", async () => {
-  assert.equal(ownedByOtherLiveProcess(THIS_PROCESS), false);
-  assert.equal(ownedByOtherLiveProcess({ pid: process.pid, id: "another-server" }), true);
-  const child = spawn(process.execPath, ["-e", ""], { stdio: "ignore" });
+test("ownership: this process is never 'another'; the same running instance is; an exited one, or an unrelated process reusing its pid, is not", async () => {
+  assert.equal(await ownedByOtherLiveProcess(THIS_PROCESS), false);
+  const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1 << 30)"], { stdio: "ignore" });
   const pid = child.pid!;
-  await new Promise((r) => child.on("exit", r));
-  assert.equal(ownedByOtherLiveProcess({ pid, id: "exited" }), false);
+  try {
+    const started = await processStartTime(pid);
+    assert.ok(started, "the start time of a running process can be read");
+    assert.equal(await ownedByOtherLiveProcess({ pid, id: "another-server", started }), "running");
+    // The pid is in use, but by a process that started at another time.
+    assert.equal(await ownedByOtherLiveProcess({ pid, id: "exited-server", started: "Thu Jan  1 00:00:00 1970" }), false);
+    // A record written without a start time cannot tell, so it errs toward running.
+    assert.equal(await ownedByOtherLiveProcess({ pid, id: "another-server" }), "unverified");
+  } finally {
+    child.kill("SIGKILL");
+    await new Promise((r) => child.on("exit", r));
+  }
+  assert.equal(await ownedByOtherLiveProcess({ pid, id: "exited" }), false);
 });

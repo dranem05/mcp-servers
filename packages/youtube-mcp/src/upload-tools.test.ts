@@ -4,6 +4,7 @@ import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFile
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { randomBytes } from "node:crypto";
+import { spawn } from "node:child_process";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { createServer } from "./server.js";
@@ -1164,4 +1165,99 @@ test("property 6: when the session has expired, an unknown id stays unknown and 
   const again = await call(h, "youtube_video_upload_continue", { filePath: file });
   assert.equal(again.state, "completed_id_unknown");
   assert.ok(!allRecordsText(h).includes("FAKE-SESSION-SECRET"));
+});
+
+// Rewrites the owner of every record in the harness's directory.
+function setOwner(h: Harness, owner: Record<string, unknown>): string[] {
+  const paths: string[] = [];
+  for (const name of readdirSync(h.uploadDir)) {
+    const path = join(h.uploadDir, name);
+    const record = JSON.parse(readFileSync(path, "utf8"));
+    record.owner = owner;
+    writeFileSync(path, JSON.stringify(record));
+    paths.push(path);
+  }
+  return paths;
+}
+
+test("an upload whose owner exited is carried on even when an unrelated process now has its pid; a record without the owner's start time names its file", async () => {
+  const unrelated = spawn(process.execPath, ["-e", "setInterval(() => {}, 1 << 30)"], { stdio: "ignore" });
+  const pid = unrelated.pid!;
+  const exitedOwner = { pid, id: "exited-server", started: "Thu Jan  1 00:00:00 1970" };
+  try {
+    const cont = await harness();
+    cont.google.msPerChunk = 20_000;
+    const file = videoFile(3 * MiB);
+    assert.equal((await call(cont, "youtube_video_upload", { ...BASE, filePath: file })).state, "in_progress");
+    setOwner(cont, exitedOwner);
+    const sent = chunkPuts(cont).length;
+    const out = await call(cont, "youtube_video_upload_continue", { filePath: file });
+    assert.equal(out.error, undefined, JSON.stringify(out));
+    assert.ok(chunkPuts(cont).length > sent, "the upload was taken over and carried on");
+    assert.equal(JSON.parse(Object.values(recordFiles(cont))[0]).owner.pid, process.pid);
+
+    const drop = await harness();
+    drop.google.msPerChunk = 20_000;
+    const other = videoFile(3 * MiB);
+    await call(drop, "youtube_video_upload", { ...BASE, filePath: other });
+    setOwner(drop, exitedOwner);
+    assert.equal((await call(drop, "youtube_video_upload_abandon", { filePath: other })).state, "abandoned");
+
+    const legacy = await harness();
+    legacy.google.msPerChunk = 20_000;
+    const third = videoFile(3 * MiB);
+    await call(legacy, "youtube_video_upload", { ...BASE, filePath: third });
+    const [path] = setOwner(legacy, { pid, id: "older-server" });
+    const n = legacy.google.requests.length;
+    const refused = await call(legacy, "youtube_video_upload_abandon", { filePath: third });
+    assert.match(refused.error, /could not be verified/);
+    assert.ok(refused.error.includes(path), `the record file is named: ${refused.error}`);
+    assert.equal(legacy.google.requests.length, n);
+  } finally {
+    unrelated.kill("SIGKILL");
+  }
+});
+
+test("while a completed upload's id is unread, upload_again is refused until continue reads it", async () => {
+  const h = await harness();
+  h.google.nonJsonVideoBodies = 1;
+  const file = videoFile(MiB);
+  assert.equal((await call(h, "youtube_video_upload", { ...BASE, filePath: file })).state, "completed_id_unknown");
+  const n = h.google.requests.length;
+  const refused = await call(h, "youtube_video_upload", { ...BASE, filePath: file, upload_again: true });
+  assert.match(refused.error, /youtube_video_upload_continue with this filePath first/);
+  assert.doesNotMatch(refused.error, /call again with upload_again/);
+  assert.equal(h.google.requests.length, n, "nothing was sent");
+  assert.equal(Object.keys(recordFiles(h)).length, 1, "no new record");
+  const plain = await call(h, "youtube_video_upload", { ...BASE, filePath: file });
+  assert.doesNotMatch(plain.error, /call again with upload_again/);
+
+  assert.equal((await call(h, "youtube_video_upload_continue", { filePath: file })).videoId, VIDEO_ID);
+  h.google.reset();
+  h.google.videoId = "FAKEVIDEO02";
+  const again = await call(h, "youtube_video_upload", { ...BASE, filePath: file, upload_again: true });
+  assert.equal(again.state, "completed");
+  assert.equal(again.videoId, "FAKEVIDEO02");
+});
+
+test("a different file put at the path between two chunks of one call supplies no chunk", async () => {
+  const h = await harness();
+  const file = videoFile(3 * MiB);
+  const original = readFileSync(file);
+  const replacement = file.replace(/\.mp4$/, "-replacement.mp4");
+  writeFileSync(replacement, randomBytes(3 * MiB));
+  const later = new Date(statSync(file).mtimeMs + 5_000);
+  utimesSync(replacement, later, later);
+  h.google.onChunk = (n) => {
+    if (n === 1) renameSync(replacement, file);
+  };
+  const out = await call(h, "youtube_video_upload", { ...BASE, filePath: file });
+  assert.equal(chunkPuts(h).length, 1, "no chunk was sent after the file was replaced");
+  assert.ok(h.google.received.equals(original.subarray(0, MiB)));
+  assert.equal(out.state, "in_progress");
+  assert.equal(out.videoCreated, false);
+  assert.match(out.error, /changed during this call/);
+  // The new content has no record, so a continue at the path sends nothing either.
+  assert.match((await call(h, "youtube_video_upload_continue", { filePath: file })).error, /No upload of this file's content/);
+  assert.equal(chunkPuts(h).length, 1);
 });

@@ -22,6 +22,7 @@ import {
   StoredRecord,
   StoredVideo,
   THIS_PROCESS,
+  thisOwner,
   UploadRecord,
   UploadStore,
 } from "./upload-state.js";
@@ -461,11 +462,28 @@ function progress(n: number, total: number): string {
   return `${n} of ${total} bytes (${total === 0 ? 0 : Math.floor((n / total) * 100)}%)`;
 }
 
-function heldElsewhere(owner: Owner): Error {
+// The refusal for an upload another live process may own. When that process
+// could not be confirmed as the owner, the record file is named so that a
+// record left by an exited owner whose pid was reused can still be removed.
+function heldElsewhere(entry: StoredRecord, live: "running" | "unverified"): Error {
+  const owner: Owner = entry.record.owner;
+  if (live === "unverified") {
+    return new Error(
+      `This upload belongs to server process pid ${owner.pid}, and a process with that pid is running, but whether it is that server process could not be verified, so this one will not send into its session. ` +
+        `If it is, continue the upload from the client session that started it. If it is not (the owner exited and its pid was reused), remove the record file ${entry.path} by hand to drop this upload, ` +
+        `after checking the channel for a video if its last bytes may have been sent. ${NOTHING_SENT}`
+    );
+  }
   return new Error(
     `This upload belongs to another server process (pid ${owner.pid}) that is still running, so this one will not send into its session. ` +
       `Continue it from the client session that started it, or call again after that process has exited. ${NOTHING_SENT}`
   );
+}
+
+// Throws the refusal when another live process may own the record.
+async function refuseIfHeldElsewhere(entry: StoredRecord): Promise<void> {
+  const live = await ownedByOtherLiveProcess(entry.record.owner);
+  if (live) throw heldElsewhere(entry, live);
 }
 
 const RUNNING_HERE = "Another call in this server process is running an upload of this content. Wait for its result, then call again. Nothing was sent.";
@@ -532,7 +550,7 @@ export class VideoUploader {
   private async own(entry: StoredRecord): Promise<StoredRecord> {
     const owner = entry.record.owner;
     if (owner.id === THIS_PROCESS.id) return entry;
-    if (ownedByOtherLiveProcess(owner)) throw heldElsewhere(owner);
+    await refuseIfHeldElsewhere(entry);
     const taken = await this.deps.store.takeOver(entry);
     if (!taken) throw new Error(`Another server process took over this upload, or started a new one of the same content, at the same moment. Call again. ${NOTHING_SENT}`);
     return taken;
@@ -540,13 +558,23 @@ export class VideoUploader {
 
   // The refusal for starting a new upload of `file`, based on every record
   // for its content. Network-free; used by dry runs too.
-  refuseStart(file: VideoFile, uploadAgain: boolean, history: StoredRecord[]): void {
+  async refuseStart(file: VideoFile, uploadAgain: boolean, history: StoredRecord[]): Promise<void> {
     const latest = history.at(-1)?.record;
-    if (latest && (latest.state === "in_progress" || (latest.state === "starting" && ownedByOtherLiveProcess(latest.owner)))) {
+    if (latest && (latest.state === "in_progress" || (latest.state === "starting" && (await ownedByOtherLiveProcess(latest.owner))))) {
       throw new Error(
         `An upload of this file's content is already in progress (the upload recorded for ${latest.filePath}, started ${latest.startedAt}; ` +
           `${progress(latest.bytesConfirmed, latest.sizeBytes)} confirmed). ${NEXT_CONTINUE} Or call youtube_video_upload_abandon to drop it. ${NOTHING_SENT}`
       );
+    }
+    // A new record would become the one continue acts on, leaving this
+    // video's id unreadable, so even upload_again waits until it is read.
+    for (const { record: r } of history) {
+      if (r.state === "completed_id_unknown" && r.sessionUri) {
+        throw new Error(
+          `This file's content was already uploaded (the upload recorded for ${r.filePath}, started ${r.startedAt}); Google confirmed the video but its id has not been read yet. ` +
+            `Call youtube_video_upload_continue with this filePath first to read it. upload_again can create another video from this content once the id is read or the upload session has expired. ${NOTHING_SENT}`
+        );
+      }
     }
     if (uploadAgain) return;
     for (const { record: r } of [...history].reverse()) {
@@ -569,7 +597,7 @@ export class VideoUploader {
 
   // The dry-run check for a new upload.
   async checkCanStart(file: VideoFile, uploadAgain: boolean): Promise<void> {
-    this.refuseStart(file, uploadAgain, await this.history(file));
+    await this.refuseStart(file, uploadAgain, await this.history(file));
   }
 
   private token(budget: UploadBudget): Promise<string> {
@@ -588,7 +616,7 @@ export class VideoUploader {
       hold(file);
       if (signal.aborted) throw new Error(`The call was canceled before anything was sent. No video was created.`);
       const history = await this.history(file);
-      this.refuseStart(file, uploadAgain, history);
+      await this.refuseStart(file, uploadAgain, history);
       if (budget.requestTimeout(SESSION_START_TIMEOUT_MS) === undefined) {
         throw new Error(`This call's time ran out before the upload session could be started. ${NOTHING_SENT}`);
       }
@@ -610,7 +638,7 @@ export class VideoUploader {
           ...(input.notifySubscribers !== undefined ? { notifySubscribers: input.notifySubscribers } : {}),
         },
         state: "starting",
-        owner: THIS_PROCESS,
+        owner: await thisOwner(),
         bytesConfirmed: 0,
         offsetKnown: true,
         finalBytesSent: false,
@@ -622,7 +650,7 @@ export class VideoUploader {
       // since the history was read, this call is refused.
       const entry = await this.deps.store.create(record, (history.at(-1)?.seq ?? 0) + 1);
       if (!entry) {
-        this.refuseStart(file, uploadAgain, await this.history(file));
+        await this.refuseStart(file, uploadAgain, await this.history(file));
         throw new Error(`Another server process started an upload of this file's content at the same moment. Call again to see its state. ${NOTHING_SENT}`);
       }
 
@@ -701,7 +729,8 @@ export class VideoUploader {
   dryContinue(filePath: string, budget: UploadBudget, signal: AbortSignal): Promise<Record<string, unknown>> {
     return this.run(async () => {
       const file = await inspectVideoFile(filePath, budget, signal, this.deps.readAt);
-      const { record } = await this.current(file);
+      const entry = await this.current(file);
+      const { record } = entry;
       const recorded = VideoUploader.settledResult(record) ?? {
         state: record.state,
         videoCreated: record.state === "completed_id_unknown" ? true : record.finalBytesSent ? "unknown" : false,
@@ -710,11 +739,11 @@ export class VideoUploader {
         confirmedCountIsCurrent: record.offsetKnown,
       };
       const base = { dry_run: true, nothing_sent: true, recorded };
-      if (record.state === "starting" && ownedByOtherLiveProcess(record.owner)) throw heldElsewhere(record.owner);
+      if (record.state === "starting") await refuseIfHeldElsewhere(entry);
       if (record.state !== "in_progress" && !(record.state === "completed_id_unknown" && record.sessionUri)) {
         return { ...base, would: `send nothing: this upload is ${record.state}` };
       }
-      if (ownedByOtherLiveProcess(record.owner)) throw heldElsewhere(record.owner);
+      await refuseIfHeldElsewhere(entry);
       const query = { step: "ask Google how many bytes it holds", method: "PUT", headers: { "Content-Range": `bytes */${record.sizeBytes}` } };
       if (record.state === "completed_id_unknown") {
         return { ...base, would: "ask Google for the completed video's id over the upload session, sending no video bytes", would_send: [query] };
@@ -770,7 +799,7 @@ export class VideoUploader {
       const file = await inspectVideoFile(filePath, budget, signal, this.deps.readAt);
       hold(file);
       let entry = await this.current(file);
-      if (entry.record.state === "starting" && ownedByOtherLiveProcess(entry.record.owner)) throw heldElsewhere(entry.record.owner);
+      if (entry.record.state === "starting") await refuseIfHeldElsewhere(entry);
       const settled = VideoUploader.settledResult(entry.record);
       if (settled) return settled;
       entry = await this.own(entry);
@@ -805,7 +834,7 @@ export class VideoUploader {
           `This upload completed (Google confirmed it) but the video's id has not been read yet; there is nothing to abandon. Call youtube_video_upload_continue with this filePath to read the id. ${NOTHING_SENT}`
         );
       }
-      if (r.state === "starting" && ownedByOtherLiveProcess(r.owner)) throw heldElsewhere(r.owner);
+      if (r.state === "starting") await refuseIfHeldElsewhere(entry);
       if (r.state !== "in_progress") {
         return { ...VideoUploader.settledResult(r), note: `Nothing to abandon: this upload is already ${r.state}.` };
       }
@@ -902,6 +931,18 @@ export class VideoUploader {
               signal,
               "reading the next chunk of the video file"
             );
+            // The chunk was read by path. Checking the file at the path after
+            // the read means a different file put there during the call
+            // supplies no chunk that is sent.
+            const now = await withinBudget(() => stat(readPath), budget, signal, "checking the video file is unchanged");
+            if (now.size !== record.sizeBytes || now.mtimeMs !== record.mtimeMs) {
+              return {
+                ...stop("the file changed during this call"),
+                error:
+                  "The file at this path changed during this call (its size or modification time differs from when this upload began), so its remaining bytes might not match what was sent and they were not sent. " +
+                  "Call youtube_video_upload_abandon, then start again.",
+              };
+            }
             const before = { offsetKnown: record.offsetKnown, finalBytesSent: record.finalBytesSent };
             record.offsetKnown = false;
             if (end === record.sizeBytes) record.finalBytesSent = true;
