@@ -93,36 +93,42 @@ export function countMentions(text: string): number {
 // as a replacement character instead of the text given.
 const LONE_SURROGATE_RE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
 
-const NOTHING_SENT = "Nothing was sent.";
+export const NOTHING_SENT = "Nothing was sent.";
 
 // Whitespace, control characters and invisible format characters. The
 // URL parser silently drops some of these (tabs and newlines anywhere, a
 // soft hyphen in the host), so the URL Meta would fetch could differ from
-// the one checked here; none belongs in an image URL.
+// the one checked here; none belongs in a media URL.
 const URL_UNSAFE_CHAR_RE = /[\s\p{Cc}\p{Cf}]/u;
 
-export function validateImageUrl(imageUrl: string): void {
-  if (imageUrl !== imageUrl.trim()) {
-    throw new Error(`image_url has leading or trailing whitespace. ${NOTHING_SENT}`);
+// A URL Meta fetches itself (image_url, video_url, cover_url): https, no
+// stray characters, no credentials. This server never fetches it.
+export function validatePublicUrl(field: string, value: string): void {
+  if (value !== value.trim()) {
+    throw new Error(`${field} has leading or trailing whitespace. ${NOTHING_SENT}`);
   }
   let parsed: URL;
   try {
-    parsed = new URL(imageUrl);
+    parsed = new URL(value);
   } catch {
-    throw new Error(`image_url is not a valid URL. ${NOTHING_SENT}`);
+    throw new Error(`${field} is not a valid URL. ${NOTHING_SENT}`);
   }
-  if (URL_UNSAFE_CHAR_RE.test(imageUrl)) {
-    throw new Error(`image_url contains a whitespace or control character (or an invisible format character). ${NOTHING_SENT}`);
+  if (URL_UNSAFE_CHAR_RE.test(value)) {
+    throw new Error(`${field} contains a whitespace or control character (or an invisible format character). ${NOTHING_SENT}`);
   }
   if (parsed.protocol !== "https:") {
-    throw new Error(`image_url must be an https URL (got ${parsed.protocol}). ${NOTHING_SENT}`);
+    throw new Error(`${field} must be an https URL (got ${parsed.protocol}). ${NOTHING_SENT}`);
   }
   if (parsed.username !== "" || parsed.password !== "") {
-    throw new Error(`image_url contains a user name or password; Meta must be able to fetch it without credentials. ${NOTHING_SENT}`);
+    throw new Error(`${field} contains a user name or password; Meta must be able to fetch it without credentials. ${NOTHING_SENT}`);
   }
 }
 
-function assertEncodable(field: string, text: string): void {
+export function validateImageUrl(imageUrl: string): void {
+  validatePublicUrl("image_url", imageUrl);
+}
+
+export function assertEncodable(field: string, text: string): void {
   if (LONE_SURROGATE_RE.test(text)) {
     throw new Error(`${field} contains an unpaired surrogate (a broken character) that cannot be sent unchanged. ${NOTHING_SENT}`);
   }

@@ -1,5 +1,6 @@
 // Test support: a fake fetch that records every request (method, URL and,
-// for a POST, its headers and body) and answers from a route table.
+// for a POST, its headers and body) and answers from a route table. A text
+// body is also decoded as a form; a binary (upload) body is kept as bytes.
 import { FetchLike } from "./graph.js";
 
 export interface RecordedCall {
@@ -11,6 +12,9 @@ export interface RecordedCall {
   // The raw request body, and the same body decoded as a form.
   body?: string;
   form?: URLSearchParams;
+  bytes?: Uint8Array;
+  // The request's abort signal, so a route can watch for a cancel.
+  signal?: AbortSignal;
 }
 
 // A route may answer asynchronously, to let a test act while a request is
@@ -28,7 +32,9 @@ export function fakeFetch(route: Route): { fetch: FetchLike; calls: RecordedCall
       hasSignal: init.signal instanceof AbortSignal,
       url,
       ...(init.headers ? { headers: init.headers } : {}),
-      ...(init.body !== undefined ? { body: init.body, form: new URLSearchParams(init.body) } : {}),
+      ...(typeof init.body === "string" ? { body: init.body, form: new URLSearchParams(init.body) } : {}),
+      ...(init.body instanceof Uint8Array ? { bytes: init.body } : {}),
+      ...(init.signal ? { signal: init.signal } : {}),
     };
     calls.push(call);
     const res = (await route(url, call)) ?? { status: 404, body: { error: { message: `no fake route for ${url.pathname}`, code: 803 } } };

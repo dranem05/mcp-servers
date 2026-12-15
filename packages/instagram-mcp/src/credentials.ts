@@ -99,21 +99,25 @@ export function readCredentials(path: string, slug: string, tokenDir?: string): 
   return { ...(creds as Credentials), expires_at: expires };
 }
 
-// Writes the file atomically (temp file in the same directory, then rename)
-// with mode 0600, so a reader never sees a partial file and the token is
-// never world- or group-readable.
-export function writeCredentialsAtomic(path: string, creds: Credentials): void {
+// Writes JSON atomically (temp file in the same directory, then rename)
+// with mode 0600, so a reader never sees a partial file and the contents
+// are never world- or group-readable.
+export function writeJsonAtomic(path: string, data: unknown): void {
   const dir = dirname(path);
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   const tmp = join(dir, `.${randomBytes(6).toString("hex")}.tmp`);
   try {
-    writeFileSync(tmp, JSON.stringify(creds, null, 2) + "\n", { mode: 0o600, flag: "wx" });
+    writeFileSync(tmp, JSON.stringify(data, null, 2) + "\n", { mode: 0o600, flag: "wx" });
     chmodSync(tmp, 0o600);
     renameSync(tmp, path);
   } catch (e) {
     rmSync(tmp, { force: true });
     throw e;
   }
+}
+
+export function writeCredentialsAtomic(path: string, creds: Credentials): void {
+  writeJsonAtomic(path, creds);
 }
 
 export type ExpiryStatus =
