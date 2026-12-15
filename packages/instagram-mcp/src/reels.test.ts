@@ -2,6 +2,7 @@ import { test, after } from "node:test";
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
+import { execFile } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -9,7 +10,7 @@ import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { createServer } from "./server.js";
 import { credentialsPath, writeCredentialsAtomic } from "./credentials.js";
 import { apiErrorFrom, ruploadPost, ruploadUrl } from "./graph.js";
-import { CallBudget, REEL_MAX_BYTES, reelRecordsPath, validateVideoPath } from "./reels.js";
+import { CallBudget, RECORD_LOCK_STALE_MS, REEL_MAX_BYTES, ReelRecords, reelRecordsPath, validateVideoPath } from "./reels.js";
 import { FAKE_TOKEN, FAKE_USER_ID, FAKE_USER_ID_2, FAKE_USERNAME, fakeFetch, RecordedCall, Route } from "./testing.js";
 
 // Drives the Reel and comment tools through an MCP client against a fake
@@ -1131,6 +1132,89 @@ test("text from Meta is redacted before it is cut, so a token across the cut lea
   assert.equal(r2.isError, false, r2.text);
   assert.ok(!r2.text.includes(fragment), r2.text);
   await st.close();
+});
+
+// Runs `count` record updates in a separate node process, starting at
+// wall-clock time `goAt` so two processes contend for the record file.
+const CHILD = `
+const [mod, file, mode, tag, count, goAt, now] = process.argv.slice(1);
+const { ReelRecords } = await import(mod);
+const records = new ReelRecords(file, () => new Date(now));
+while (Date.now() < Number(goAt)) {}
+const wins = [];
+for (let i = 0; i < Number(count); i++) {
+  if (mode === "merge") {
+    await records.add({ container_id: tag + i, account_id: "1", created_at: now, source: "url" }, 10000);
+    await records.update("shared", (c) => ({ upload_timeouts: (c.upload_timeouts ?? 0) + 1 }), 10000);
+  } else {
+    try {
+      await records.update("c" + i, (c) => {
+        if (c.publish) throw new Error("already sent");
+        return { publish: { sent_at: now, outcome: "unknown", media_id: tag } };
+      }, 10000);
+      wins.push(i);
+    } catch (e) {
+      if (e.message !== "already sent") throw e;
+    }
+  }
+}
+process.stdout.write(JSON.stringify(wins));
+`;
+
+function runRecordProcess(file: string, mode: "merge" | "publish", tag: string, count: number, goAt: number): Promise<number[]> {
+  const mod = new URL("./reels.js", import.meta.url).href;
+  return new Promise((resolve, reject) => {
+    execFile(process.execPath, ["--input-type=module", "-e", CHILD, mod, file, mode, tag, String(count), String(goAt), NOW.toISOString()], (err, stdout, stderr) =>
+      err ? reject(new Error(`${err.message}\n${stderr}`)) : resolve(JSON.parse(stdout))
+    );
+  });
+}
+
+function seedRecords(ids: string[]): string {
+  const dir = join(root, `p${n++}`);
+  mkdirSync(dir, { recursive: true });
+  const file = reelRecordsPath(dir, "test");
+  writeFileSync(file, JSON.stringify({ reels: ids.map((id) => ({ container_id: id, account_id: "1", created_at: NOW.toISOString(), source: "url" })) }));
+  return file;
+}
+
+test("two server processes writing the record file at once lose no record and no field", async () => {
+  const file = seedRecords(["shared"]);
+  const goAt = Date.now() + 300;
+  await Promise.all([runRecordProcess(file, "merge", "a", 40, goAt), runRecordProcess(file, "merge", "b", 40, goAt)]);
+  const all = JSON.parse(readFileSync(file, "utf-8")).reels;
+  assert.equal(all.length, 81);
+  assert.equal(all.find((r: any) => r.container_id === "shared").upload_timeouts, 80);
+});
+
+test("two server processes racing to mark the same containers as sent for publishing: exactly one wins each", async () => {
+  const ids = Array.from({ length: 30 }, (_, i) => `c${i}`);
+  const file = seedRecords(ids);
+  const goAt = Date.now() + 300;
+  const [a, b] = await Promise.all([runRecordProcess(file, "publish", "a", 30, goAt), runRecordProcess(file, "publish", "b", 30, goAt)]);
+  assert.deepEqual([...a, ...b].sort((x, y) => x - y), ids.map((_, i) => i), "every container was marked once");
+  const all = JSON.parse(readFileSync(file, "utf-8")).reels;
+  for (const i of a) assert.equal(all.find((r: any) => r.container_id === `c${i}`).publish.media_id, "a");
+  for (const i of b) assert.equal(all.find((r: any) => r.container_id === `c${i}`).publish.media_id, "b");
+});
+
+test("a record lock left by a dead process is recovered after its age limit; a live one makes a write wait, then fail, writing nothing", async () => {
+  const file = seedRecords(["c0"]);
+  const records = new ReelRecords(file, () => NOW);
+  const lock = `${file}.lock`;
+  writeFileSync(lock, "a process that died");
+  const old = new Date(Date.now() - RECORD_LOCK_STALE_MS - 5_000);
+  utimesSync(lock, old, old);
+  await records.update("c0", () => ({ upload: "complete" }));
+  assert.equal(records.get("c0")?.upload, "complete");
+  assert.throws(() => statSync(lock), /ENOENT/, "the lock is released after the write");
+
+  writeFileSync(lock, "a live process");
+  const started = Date.now();
+  await assert.rejects(records.update("c0", () => ({ upload: "incomplete" }), 100), /locked by another process/);
+  assert.ok(Date.now() - started >= 100);
+  assert.equal(records.get("c0")?.upload, "complete");
+  assert.equal(readFileSync(lock, "utf-8"), "a live process", "another process's lock is left alone");
 });
 
 test("every request went to graph.facebook.com or rupload.facebook.com with redirects refused and a timeout; the token went only to those two hosts; no output held it", () => {
