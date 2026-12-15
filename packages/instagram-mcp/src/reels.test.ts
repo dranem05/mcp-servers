@@ -801,6 +801,20 @@ test("ruploadPost refuses any host but rupload.facebook.com, other ports, paths,
   assert.equal(calls[0].redirect, "error");
 });
 
+test("ruploadPost keeps the token out of its own errors: an echoed Authorization header, request or body is redacted", async () => {
+  const token = "EAAfake/upload+token=with reserved~00000000000";
+  const echo = async (url: string, init: any) => {
+    throw new TypeError(`fetch failed for ${url} headers ${JSON.stringify(init.headers)}`, { cause: `Authorization: OAuth ${token}` });
+  };
+  const e1 = await ruploadPost(echo, ruploadUrl(V, CONTAINER_ID), new Uint8Array(2), 0, 2, token, 5_000).catch((e) => e);
+  const html = fakeFetch(() => ({ status: 502, body: `<html>OAuth ${token}</html>` }));
+  const e2 = await ruploadPost(html.fetch, ruploadUrl(V, CONTAINER_ID), new Uint8Array(2), 0, 2, token, 5_000).catch((e) => e);
+  for (const e of [e1, e2]) {
+    assert.match(e.message, /rupload\.facebook\.com|HTTP 502/);
+    for (const form of [token, encodeURIComponent(token)]) assert.ok(!e.message.includes(form), e.message);
+  }
+});
+
 test("a redirect from rupload is not followed: the request fails and the upload is reported incomplete", async () => {
   const { path } = videoFile();
   const followed: string[] = [];
