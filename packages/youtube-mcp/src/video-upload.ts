@@ -879,7 +879,9 @@ export class VideoUploader {
         let sentBytes = 0;
         let started = this.deps.clock();
         try {
-          if (!record.offsetKnown) {
+          // With every byte confirmed there is no chunk left to send; only a
+          // status query can tell whether the video was created.
+          if (!record.offsetKnown || record.bytesConfirmed >= record.sizeBytes) {
             const t = budget.requestTimeout(STATUS_QUERY_TIMEOUT_MS);
             if (t === undefined) return stop("this call's time ran out");
             res = await send(
@@ -1022,14 +1024,15 @@ export class VideoUploader {
             msPerByte = (this.deps.clock() - started) / sentBytes;
           }
           record.bytesConfirmed = held;
-          record.offsetKnown = true;
           // Google holds less than the whole file, so the upload is not
-          // complete and no video exists yet.
+          // complete and no video exists yet. Holding every byte without
+          // confirming the video leaves the outcome to a status query, which
+          // the record on disk says so that any later call sends one.
+          record.offsetKnown = held < record.sizeBytes;
           if (held < record.sizeBytes) record.finalBytesSent = false;
           await save();
           failures = 0;
           if (held === record.sizeBytes) {
-            record.offsetKnown = false;
             return stop("Google holds every byte but has not yet confirmed the video");
           }
           continue;
@@ -1059,6 +1062,16 @@ export class VideoUploader {
           await save();
           lastError = err.message;
           return stop("Google refused the request; the session is kept for a later call");
+        }
+        // Once Google may hold the whole file, a refused status query does not
+        // say whether the video was created: the record stays in progress,
+        // blocking a fresh upload, with the session kept for a later query.
+        if (sentBytes === 0 && (record.finalBytesSent || record.bytesConfirmed >= record.sizeBytes)) {
+          record.finalBytesSent = true;
+          record.offsetKnown = false;
+          await save();
+          lastError = err.message;
+          return stop("Google refused the status query, so whether the video was created is unknown");
         }
         // Any other answer is a definite refusal of this request: the upload
         // did not complete, and the session is not used again.

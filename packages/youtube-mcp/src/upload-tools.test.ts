@@ -34,7 +34,7 @@ function videoFile(bytes: number): string {
   return p;
 }
 
-type Fault = "throw" | "partial-then-throw" | "hang" | "complete-then-hang" | "503";
+type Fault = "throw" | "partial-then-throw" | "hang" | "complete-then-hang" | "hold-all-then-308" | "503" | "400";
 
 function response(status: number, headers: Record<string, string> = {}, body = ""): HttpResponseLike {
   const h = new Headers(headers);
@@ -144,6 +144,13 @@ class FakeGoogle {
         this.received = Buffer.concat([this.received, chunk!.data]);
         this.complete = this.received.length === this.total;
         return hangUntilAbort(init.signal, this.markAborted);
+      case "hold-all-then-308":
+        // Google takes the whole chunk but answers as if the upload were not
+        // yet complete.
+        this.received = Buffer.concat([this.received, chunk!.data]);
+        return Promise.resolve(this.progress());
+      case "400":
+        return Promise.resolve(response(400, {}, JSON.stringify({ error: { message: "Bad Request", errors: [{ reason: "badRequest" }] } })));
       case "503":
         return Promise.resolve(response(503, {}, JSON.stringify({ error: { message: "Backend Error", errors: [{ reason: "backendError" }] } })));
       default:
@@ -615,6 +622,74 @@ test("abandon after the last bytes were sent asks Google first and refuses if th
   assert.equal(out.state, "completed");
   assert.equal(out.videoId, VIDEO_ID);
   assert.match(out.note, /not abandoned/);
+});
+
+// Uploads a 1 MiB file whose only chunk Google holds in full while answering
+// 308, so the video is neither confirmed nor ruled out.
+async function leaveAllBytesHeld(h: Harness): Promise<string> {
+  h.google.chunkFaults = ["hold-all-then-308"];
+  const file = videoFile(MiB);
+  const out = await call(h, "youtube_video_upload", { ...BASE, filePath: file });
+  assert.equal(out.state, "in_progress");
+  assert.equal(out.videoCreated, "unknown");
+  assert.match(out.stoppedBecause, /holds every byte/);
+  return file;
+}
+
+test("when Google holds every byte without confirming the video, a later server only sends a status query, then reads the video", async () => {
+  const first = await harness();
+  const file = await leaveAllBytesHeld(first);
+  const google = first.google;
+  const [recordName] = Object.keys(recordFiles(first));
+  const recordPath = join(first.uploadDir, recordName);
+  const onDisk = JSON.parse(readFileSync(recordPath, "utf8"));
+  assert.equal(onDisk.offsetKnown, false, "the record says the next step is a status query");
+  assert.equal(onDisk.bytesConfirmed, MiB);
+  assert.equal(onDisk.finalBytesSent, true);
+
+  // A new server on the same record directory has only the record on disk.
+  const second = await harness(undefined, google, { uploadDir: first.uploadDir });
+  const n = google.requests.length;
+  const pending = await call(second, "youtube_video_upload_continue", { filePath: file });
+  assert.equal(pending.state, "in_progress");
+  assert.equal(pending.videoCreated, "unknown");
+  const sent = google.requests.slice(n);
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].headers["Content-Range"], `bytes */${MiB}`);
+  assert.equal(sent[0].headers["Content-Length"], "0");
+
+  // Even a record that claims a known offset with every byte confirmed gets
+  // only a status query, never a chunk with no bytes.
+  writeFileSync(recordPath, JSON.stringify({ ...JSON.parse(readFileSync(recordPath, "utf8")), offsetKnown: true }, null, 2));
+  google.complete = true;
+  const third = await harness(undefined, google, { uploadDir: first.uploadDir });
+  const m = google.requests.length;
+  const done = await call(third, "youtube_video_upload_continue", { filePath: file });
+  assert.equal(done.state, "completed");
+  assert.equal(done.videoId, VIDEO_ID);
+  assert.ok(google.requests.slice(m).every((r) => r.headers["Content-Range"] === `bytes */${MiB}`));
+  assert.equal(google.sessionsStarted, 1);
+});
+
+test("when Google holds every byte, a refused status query keeps the outcome unknown and a fresh upload is refused", async () => {
+  const first = await harness();
+  const file = await leaveAllBytesHeld(first);
+  const google = first.google;
+  google.queryFaults = ["400"];
+  google.chunkFaults = ["400"];
+
+  const second = await harness(undefined, google, { uploadDir: first.uploadDir });
+  const out = await call(second, "youtube_video_upload_continue", { filePath: file });
+  assert.equal(out.state, "in_progress");
+  assert.equal(out.videoCreated, "unknown");
+  assert.match(out.lastError, /HTTP 400/);
+  assert.ok(allRecordsText(second).includes("FAKE-SESSION-SECRET"), "the session is kept for a later status query");
+
+  const n = google.requests.length;
+  const again = await call(second, "youtube_video_upload", { ...BASE, filePath: file });
+  assert.match(again.error, /already in progress/);
+  assert.equal(google.requests.length, n);
+  assert.equal(google.sessionsStarted, 1);
 });
 
 function srtFile(content = "1\n00:00:01,000 --> 00:00:03,000\nHello there\n\n2\n00:00:04,000 --> 00:00:06,000\nSecond line\n"): string {
