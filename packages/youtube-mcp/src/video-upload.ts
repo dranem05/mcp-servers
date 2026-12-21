@@ -180,6 +180,11 @@ export interface VideoFile {
   realPath: string;
   sizeBytes: number;
   mtimeMs: number;
+  // Which file this is on its file system, as stat reports it when the
+  // call looked the path up. A different file put at the path later has a
+  // different identity even when its size and modification time match.
+  dev: number;
+  ino: number;
   mimeType: string;
   fingerprint: string;
 }
@@ -282,7 +287,7 @@ export async function inspectVideoFile(
     throw new Error(`Video file could not be read: ${filePath}. ${NOTHING_SENT}`);
   }
   const mimeType = VIDEO_MIME_BY_EXT[extname(realPath).toLowerCase()] ?? "application/octet-stream";
-  return { realPath, sizeBytes: st.size, mtimeMs: st.mtimeMs, mimeType, fingerprint };
+  return { realPath, sizeBytes: st.size, mtimeMs: st.mtimeMs, dev: st.dev, ino: st.ino, mimeType, fingerprint };
 }
 
 const ISO_DATE_TIME_RE =
@@ -715,7 +720,7 @@ export class VideoUploader {
         throw await notStarted(`the session could not be recorded: ${e instanceof Error ? e.message : String(e)}`);
       }
 
-      return await this.pump(entry, token, signal, budget, true, file.realPath);
+      return await this.pump(entry, token, signal, budget, true, file);
     });
   }
 
@@ -816,12 +821,12 @@ export class VideoUploader {
       if (record.state === "completed_id_unknown") {
         const token = await this.token(budget);
         record.offsetKnown = false;
-        return await this.pump(entry, token, signal, budget, false, file.realPath);
+        return await this.pump(entry, token, signal, budget, false, file);
       }
       const plan = this.plan(record, file);
       const token = await this.token(budget);
       if (!plan.sendBytes) record.offsetKnown = false;
-      const out = await this.pump(entry, token, signal, budget, plan.sendBytes, file.realPath);
+      const out = await this.pump(entry, token, signal, budget, plan.sendBytes, file);
       if (!plan.sendBytes && out.state === "in_progress") {
         out.error = `${plan.because}, so the rest of the file was not sent. Call youtube_video_upload_abandon, then start again.`;
       }
@@ -856,7 +861,7 @@ export class VideoUploader {
       if (record.finalBytesSent) {
         const token = await this.token(budget);
         record.offsetKnown = false;
-        const out = await this.pump(entry, token, signal, budget, false, file.realPath);
+        const out = await this.pump(entry, token, signal, budget, false, file);
         if (out.state !== "in_progress" || !record.offsetKnown) {
           if (out.state === "completed") {
             out.note = "The upload had already completed, so it was not abandoned: the video exists.";
@@ -891,7 +896,7 @@ export class VideoUploader {
     signal: AbortSignal,
     budget: UploadBudget,
     sendBytes: boolean,
-    readPath: string
+    file: VideoFile
   ): Promise<Record<string, unknown>> {
     const record = entry.record;
     const save = () => this.deps.store.save(entry);
@@ -937,20 +942,22 @@ export class VideoUploader {
             const expected = msPerByte === undefined ? undefined : msPerByte * (end - start);
             if (budget.chunkTimeout(expected) === undefined) return stop("this call's time ran out");
             const chunk = await withinBudget(
-              () => this.deps.readAt(readPath, start, end - start),
+              () => this.deps.readAt(file.realPath, start, end - start),
               budget,
               signal,
               "reading the next chunk of the video file"
             );
             // The chunk was read by path. Checking the file at the path after
             // the read means a different file put there during the call
-            // supplies no chunk that is sent.
-            const now = await withinBudget(() => stat(readPath), budget, signal, "checking the video file is unchanged");
-            if (now.size !== record.sizeBytes || now.mtimeMs !== record.mtimeMs) {
+            // supplies no chunk that is sent: it differs in size or
+            // modification time from the upload, or, matching both, is not
+            // the file this call looked up.
+            const now = await withinBudget(() => stat(file.realPath), budget, signal, "checking the video file is unchanged");
+            if (now.size !== record.sizeBytes || now.mtimeMs !== record.mtimeMs || now.dev !== file.dev || now.ino !== file.ino) {
               return {
                 ...stop("the file changed during this call"),
                 error:
-                  "The file at this path changed during this call (its size or modification time differs from when this upload began), so its remaining bytes might not match what was sent and they were not sent. " +
+                  "The file at this path changed during this call (it is a different file, or its size or modification time differs from when this upload began), so its remaining bytes might not match what was sent and they were not sent. " +
                   "Call youtube_video_upload_abandon, then start again.",
               };
             }

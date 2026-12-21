@@ -167,11 +167,12 @@ itself, rejecting a write to a resource the channel does not own.
   error rather than guess. Continue also refuses a file whose modification
   time changed since the upload began, unless its last bytes were already
   sent (then it only asks Google for the outcome). Within a call, the
-  file at the path is checked again after each chunk is read; if its size
-  or modification time changed, that chunk and the rest are not sent.
-  Fingerprinting reads
-  the file asynchronously within the call's 45 s budget and stops on
-  cancel.
+  file at the path is checked again after each chunk is read; if it is a
+  different file (another inode, even with the same size and modification
+  time) or its size or modification time changed, that chunk and the rest
+  are not sent. A file rewritten in place that keeps its size and
+  modification time is not detected. Fingerprinting reads the file
+  asynchronously within the call's 45 s budget and stops on cancel.
 - **One record file per upload, no shared state file and no lock.**
   Records live in `<token-dir>/youtube-<slug>-uploads/`, one JSON file per
   upload named `<size>-<sha256>.<n>.json` from the fingerprint. A record is

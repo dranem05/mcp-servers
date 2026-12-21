@@ -1299,3 +1299,25 @@ test("a different file put at the path between two chunks of one call supplies n
   assert.match((await call(h, "youtube_video_upload_continue", { filePath: file })).error, /No upload of this file's content/);
   assert.equal(chunkPuts(h).length, 1);
 });
+
+test("a different file of the same size and modification time put at the path between two chunks supplies no chunk", async () => {
+  const h = await harness();
+  const file = videoFile(3 * MiB);
+  const original = readFileSync(file);
+  const replacement = file.replace(/\.mp4$/, "-twin.mp4");
+  writeFileSync(replacement, randomBytes(3 * MiB));
+  // Whole seconds, so both files carry exactly the same modification time.
+  const t = Math.floor(Date.now() / 1000) - 60;
+  utimesSync(file, t, t);
+  utimesSync(replacement, t, t);
+  assert.equal(statSync(replacement).mtimeMs, statSync(file).mtimeMs);
+  h.google.onChunk = (n) => {
+    if (n === 1) renameSync(replacement, file);
+  };
+  const out = await call(h, "youtube_video_upload", { ...BASE, filePath: file });
+  assert.equal(chunkPuts(h).length, 1, "no chunk was sent after the file was replaced");
+  assert.ok(h.google.received.equals(original.subarray(0, MiB)));
+  assert.equal(out.state, "in_progress");
+  assert.equal(out.videoCreated, false);
+  assert.match(out.error, /changed during this call/);
+});
