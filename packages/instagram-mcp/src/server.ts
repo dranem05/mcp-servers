@@ -12,6 +12,7 @@ import {
   InstagramApiError,
   Params,
   redact,
+  REQUEST_TIMEOUT_MS,
   RequestCanceledError,
   RequestTimedOutError,
   RUPLOAD_HOST,
@@ -316,18 +317,29 @@ export function createServer(ctx: ServerContext): McpServer {
   server.tool(
     "instagram_media_comments",
     "Comments on one of the account's posts or Reels, newest first, from /{ig-media-id}/comments: id, text, timestamp, username, like_count, hidden, and each comment's replies. " +
-      "Checks first that the media belongs to the account this server reads. Text is returned whole. Needs instagram_manage_comments.",
+      "Checks first that the media belongs to the account this server reads. Text is returned whole. " +
+      `The call takes at most about ${PUBLISH_BUDGET_MS / 1000} s; a limit that needs more pages than fit in that time is an error asking for a smaller one. Needs instagram_manage_comments.`,
     {
       media_id: z.string().regex(/^\d+$/, "media_id must be a numeric Instagram media id").describe("Instagram media id"),
       limit: z.number().int().min(1).max(COMMENTS_MAX).optional().describe(`Max top-level comments to return (default ${COMMENTS_PAGE}, max ${COMMENTS_MAX})`),
       include_replies: z.boolean().optional().describe("Include each comment's replies (default true)"),
     },
-    async ({ media_id, limit, include_replies }) => {
+    async ({ media_id, limit, include_replies }, extra) => {
+      const budget = new CallBudget(clock);
+      const signal = extra.signal;
+      // Each request gets at most 30 s, cut to the call's time left; a cancel
+      // or no time left stops before the next request.
+      const nextTimeout = () => {
+        if (signal.aborted) throw new Error("The call was canceled.");
+        const t = budget.requestTimeout(REQUEST_TIMEOUT_MS);
+        if (t === undefined) throw new Error(`This call's time ran out before all the comments asked for were read. Ask for a smaller limit.`);
+        return t;
+      };
       try {
         const { creds, warnings: tokenWarnings } = tokens.get();
         const warnings = [...tokenWarnings];
-        const id = await userId(creds.access_token, creds.user_id);
-        const media = await graphGet(ctx.fetch, url(media_id, { fields: "owner" }), creds.access_token, undefined, "read_comments");
+        const id = await userId(creds.access_token, creds.user_id, nextTimeout);
+        const media = await graphGet(ctx.fetch, url(media_id, { fields: "owner" }), creds.access_token, nextTimeout(), "read_comments");
         const ownerId = media?.owner?.id !== undefined && media?.owner?.id !== null ? String(media.owner.id) : undefined;
         if (ownerId !== undefined && ownerId !== id) {
           throw new Error(`Media ${media_id} belongs to Instagram account id ${ownerId}, not the account this server reads (id ${id}).`);
@@ -344,7 +356,7 @@ export function createServer(ctx: ServerContext): McpServer {
           creds.access_token,
           max,
           20,
-          undefined,
+          nextTimeout,
           "read_comments"
         );
         const comments = items.map((c) => {

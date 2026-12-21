@@ -1300,6 +1300,36 @@ test("instagram_media_comments refuses another account's media before reading co
   await bad.close();
 });
 
+test("instagram_media_comments stops within the call's time when pages are slow, and caps each request to the time left", async () => {
+  const clock = { now: 0 };
+  const timeouts: number[] = [];
+  let page = 0;
+  const h = await harness(
+    (u) => {
+      clock.now += 20_000; // every response takes 20 s
+      if (u.pathname === "/v27.0/18000000000000001") return { body: { id: "18000000000000001", owner: { id: FAKE_USER_ID } } };
+      page += 1;
+      return { body: { data: [{ ...COMMENT_A, id: `1790000000000010${page}` }], paging: { next: `https://graph.facebook.com/v27.0/18000000000000001/comments?after=${page}` } } };
+    },
+    tokenDir(true),
+    { clock }
+  );
+  const orig = AbortSignal.timeout;
+  AbortSignal.timeout = (ms: number) => (timeouts.push(ms), orig.call(AbortSignal, ms));
+  try {
+    const { json, calls, isError } = await h.call("instagram_media_comments", { media_id: "18000000000000001", limit: 10 });
+    assert.equal(isError, true);
+    assert.match(json.error, /time ran out.*smaller limit/);
+    assert.equal(calls.length, 3, "owner read and two pages fit in 45 s; no third page is started");
+    assert.ok(clock.now <= 60_000);
+    assert.ok(timeouts.every((ms) => ms <= 30_000));
+    assert.ok(timeouts[timeouts.length - 1] <= 5_000, `last request was cut to the time left, got ${timeouts[timeouts.length - 1]}`);
+  } finally {
+    AbortSignal.timeout = orig;
+    await h.close();
+  }
+});
+
 test("a denied comment read names instagram_manage_comments", async () => {
   const h = await harness((u) => {
     if (u.pathname === "/v27.0/18000000000000001") return { body: { id: "18000000000000001", owner: { id: FAKE_USER_ID } } };
