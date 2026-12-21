@@ -16,6 +16,7 @@ interface CredentialsFile {
   client_id: string;
   client_secret: string;
   refresh_token: string;
+  // Written by the minting tools; not used (see loadAuth).
   token?: string;
   token_uri?: string;
   scopes?: string[];
@@ -45,10 +46,13 @@ export function loadAuth(slug: string, tokenDir: string): LoadedCredentials {
   }
 
   const client = new google.auth.OAuth2(creds.client_id, creds.client_secret);
-  client.setCredentials({
-    refresh_token: creds.refresh_token,
-    access_token: creds.token || undefined,
-  });
+  // Only the refresh token is used. The file's access token carries no
+  // expiry, and the OAuth client treats a token without one as never
+  // expiring: calls made outside the googleapis client (the upload tools'
+  // own requests) would keep sending it after it lapsed. With no access
+  // token set, the first call mints a fresh one with its expiry, and the
+  // client refreshes it from then on.
+  client.setCredentials({ refresh_token: creds.refresh_token });
 
   return { client, scopes: creds.scopes ?? [] };
 }
