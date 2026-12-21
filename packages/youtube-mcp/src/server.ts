@@ -928,7 +928,7 @@ export function createServer(ctx: ServerContext): McpServer {
       try {
         assertVideoId("videoId", videoId);
         validateCaptionInput(language, name);
-        const file = loadCaptionFile(filePath);
+        const file = await loadCaptionFile(filePath, budget, extra.signal);
         assertScope(ctx.getScopes(), CAPTION_SCOPES, "Uploading captions");
         const req = buildCaptionInsert(videoId, language, name, isDraft, file);
         const listUrl = captionsListUrl(videoId);

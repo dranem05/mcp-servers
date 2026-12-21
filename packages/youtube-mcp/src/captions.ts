@@ -1,7 +1,8 @@
 import { randomBytes } from "node:crypto";
-import { readFileSync, statSync } from "node:fs";
+import { readFile, stat } from "node:fs/promises";
 import { isAbsolute } from "node:path";
 import { API_BASE } from "./http.js";
+import { CallLimitError, UploadBudget, withinBudget } from "./video-upload.js";
 
 // captions.insert's documented maximum file size. Larger files fail with
 // 503 backendError (up to 100 MiB) or 413 (above).
@@ -25,27 +26,51 @@ const SRT_FIRST_CUE_RE = /^\s*\d+\s*\r?\n\s*\d{1,2}:\d{2}:\d{2}[,.]\d{3}\s*-->\s
 const VTT_HEADER_RE = /^WEBVTT(?:[ \t].*)?(?:\r?\n|$)/;
 const VTT_TIMING_RE = /\d{2}:\d{2}(?::\d{2})?\.\d{3}\s*-->\s*\d{2}:\d{2}(?::\d{2})?\.\d{3}/;
 
+// Reads a whole file. Injectable so tests can stand in for slow storage.
+export type ReadWhole = (path: string) => Promise<Buffer>;
+
+const defaultReadWhole: ReadWhole = (path) => readFile(path);
+
 /**
  * Loads and checks a local caption file before any upload: the path must be
  * absolute, and the file must exist, be a regular file, be non-empty and at
  * most 20 MiB, be valid UTF-8, and be SubRip (.srt) or WebVTT with timed
  * cues. The format is read from the content, not the extension. The API no
  * longer syncs untimed transcripts, so a file without timings is refused.
+ *
+ * The file is read asynchronously and waited for no longer than the call's
+ * budget allows and not past a cancel: a file kept in cloud storage may be
+ * fetched on first read, and a blocking read would stall every tool.
  */
-export function loadCaptionFile(filePath: string): CaptionFile {
+export async function loadCaptionFile(
+  filePath: string,
+  budget: UploadBudget,
+  signal: AbortSignal,
+  read: ReadWhole = defaultReadWhole
+): Promise<CaptionFile> {
   if (!isAbsolute(filePath)) throw new Error(`Caption path must be absolute: ${filePath}. ${NOTHING_SENT}`);
+  const limited = async <T>(work: () => Promise<T>, what: string): Promise<T> => {
+    try {
+      return await withinBudget(work, budget, signal, what);
+    } catch (e) {
+      if (e instanceof CallLimitError) throw new Error(`${e.message} ${NOTHING_SENT}`);
+      throw e;
+    }
+  };
+  let st;
   try {
-    const st = statSync(filePath);
-    if (!st.isFile()) throw new Error(`Caption path is not a regular file: ${filePath}. ${NOTHING_SENT}`);
-    assertSize(st.size);
+    st = await limited(() => stat(filePath), "looking up the caption file");
   } catch (e) {
     if ((e as NodeJS.ErrnoException).code === "ENOENT") throw new Error(`Caption file not found: ${filePath}. ${NOTHING_SENT}`);
     throw e;
   }
+  if (!st.isFile()) throw new Error(`Caption path is not a regular file: ${filePath}. ${NOTHING_SENT}`);
+  assertSize(st.size);
   let data: Buffer;
   try {
-    data = readFileSync(filePath);
-  } catch {
+    data = await withinBudget(() => read(filePath), budget, signal, "reading the caption file");
+  } catch (e) {
+    if (e instanceof CallLimitError) throw new Error(`${e.message} ${NOTHING_SENT}`);
     throw new Error(`Caption file is not readable by this server: ${filePath}. ${NOTHING_SENT}`);
   }
   assertSize(data.length);
