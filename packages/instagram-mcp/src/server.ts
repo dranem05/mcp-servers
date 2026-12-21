@@ -109,6 +109,20 @@ function pick(obj: any, keys: string[]): Record<string, unknown> {
   return out;
 }
 
+// Meta returns at most 50 comments per page.
+const COMMENTS_PAGE = 50;
+const COMMENTS_MAX = 500;
+const COMMENT_FIELDS = ["id", "text", "timestamp", "username", "from{id,username}", "like_count", "hidden", "parent_id"];
+
+// One comment as a tool returns it. `username` falls back to from.username;
+// `from_id` is Meta's id for the commenter on this account.
+function commentOut(c: any): Record<string, unknown> {
+  const out = pick(c, ["id", "text", "timestamp", "username", "like_count", "hidden", "parent_id"]);
+  if (out.username === undefined && typeof c?.from?.username === "string") out.username = c.from.username;
+  if (c?.from?.id !== undefined && c?.from?.id !== null) out.from_id = String(c.from.id);
+  return out;
+}
+
 export function createServer(ctx: ServerContext): McpServer {
   const server = new McpServer({ name: "instagram-mcp", version: "0.1.0" });
   const tokens = new TokenManager({
@@ -293,6 +307,56 @@ export function createServer(ctx: ServerContext): McpServer {
           },
           warnings
         );
+      } catch (e) {
+        return errorResult(e);
+      }
+    }
+  );
+
+  server.tool(
+    "instagram_media_comments",
+    "Comments on one of the account's posts or Reels, newest first, from /{ig-media-id}/comments: id, text, timestamp, username, like_count, hidden, and each comment's replies. " +
+      "Checks first that the media belongs to the account this server reads. Text is returned whole. Needs instagram_manage_comments.",
+    {
+      media_id: z.string().regex(/^\d+$/, "media_id must be a numeric Instagram media id").describe("Instagram media id"),
+      limit: z.number().int().min(1).max(COMMENTS_MAX).optional().describe(`Max top-level comments to return (default ${COMMENTS_PAGE}, max ${COMMENTS_MAX})`),
+      include_replies: z.boolean().optional().describe("Include each comment's replies (default true)"),
+    },
+    async ({ media_id, limit, include_replies }) => {
+      try {
+        const { creds, warnings: tokenWarnings } = tokens.get();
+        const warnings = [...tokenWarnings];
+        const id = await userId(creds.access_token, creds.user_id);
+        const media = await graphGet(ctx.fetch, url(media_id, { fields: "owner" }), creds.access_token, undefined, "read_comments");
+        const ownerId = media?.owner?.id !== undefined && media?.owner?.id !== null ? String(media.owner.id) : undefined;
+        if (ownerId !== undefined && ownerId !== id) {
+          throw new Error(`Media ${media_id} belongs to Instagram account id ${ownerId}, not the account this server reads (id ${id}).`);
+        }
+        if (ownerId === undefined) {
+          warnings.push(`Meta did not return the owner of media ${media_id}, so it could not be checked that the media belongs to account id ${id}.`);
+        }
+        const max = limit ?? COMMENTS_PAGE;
+        const withReplies = include_replies ?? true;
+        const fields = [...COMMENT_FIELDS, ...(withReplies ? [`replies{${COMMENT_FIELDS.join(",")}}`] : [])].join(",");
+        const { items, truncated } = await graphGetPaged(
+          ctx.fetch,
+          url(`${media_id}/comments`, { fields, limit: Math.min(max, COMMENTS_PAGE) }),
+          creds.access_token,
+          max,
+          20,
+          undefined,
+          "read_comments"
+        );
+        const comments = items.map((c) => {
+          const out = commentOut(c);
+          if (withReplies) {
+            const replies = Array.isArray(c?.replies?.data) ? c.replies.data : [];
+            out.replies = replies.map(commentOut);
+            if (typeof c?.replies?.paging?.next === "string") out.moreRepliesAvailable = true;
+          }
+          return out;
+        });
+        return withWarnings({ media_id, count: comments.length, moreAvailable: truncated, comments }, warnings);
       } catch (e) {
         return errorResult(e);
       }

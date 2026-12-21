@@ -72,7 +72,7 @@ export class InstagramApiError extends Error {
 
 // Which permissions a denied call needed: the read tools', publishing's or
 // commenting's.
-export type CallScope = "read" | "publish" | "comment";
+export type CallScope = "read" | "publish" | "comment" | "read_comments";
 
 const PERMISSION_HINT: Record<CallScope, string> = {
   read: "Permission denied. The token needs the instagram_basic and instagram_manage_insights permissions.",
@@ -80,6 +80,8 @@ const PERMISSION_HINT: Record<CallScope, string> = {
     "Permission denied. Publishing needs the instagram_content_publish permission (with instagram_basic). Add it to the Unified login configuration and generate a new token.",
   comment:
     "Permission denied. Commenting needs the instagram_manage_comments permission (with instagram_basic). Add it to the Unified login configuration and generate a new token.",
+  read_comments:
+    "Permission denied. Reading comments needs the instagram_manage_comments permission (with instagram_basic). Add it to the Unified login configuration and generate a new token.",
 };
 
 // Readable hints for Meta error codes. Rate-limit codes per Meta's Graph API
@@ -367,13 +369,14 @@ export async function graphGetPaged(
   token: string,
   max: number,
   maxPages = 20,
-  pageTimeout: () => number = () => REQUEST_TIMEOUT_MS
+  pageTimeout: () => number = () => REQUEST_TIMEOUT_MS,
+  scope: CallScope = "read"
 ): Promise<{ items: any[]; truncated: boolean }> {
   const items: any[] = [];
   let url: URL | undefined = first;
   let pages = 0;
   while (url && items.length < max && pages < maxPages) {
-    const page = await graphGet(fetchFn, url, token, pageTimeout());
+    const page = await graphGet(fetchFn, url, token, pageTimeout(), scope);
     pages += 1;
     for (const item of Array.isArray(page?.data) ? page.data : []) {
       if (items.length < max) items.push(item);

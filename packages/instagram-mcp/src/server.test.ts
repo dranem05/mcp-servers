@@ -1221,6 +1221,92 @@ test("a fractional clock still yields whole-millisecond timeouts, so a slow but 
   await h.close();
 });
 
+const commentsRoute = (owner: string | undefined, pages: unknown[]): Route => (u) => {
+  if (u.pathname === "/v27.0/18000000000000001") return { body: { id: "18000000000000001", ...(owner ? { owner: { id: owner } } : {}) } };
+  if (u.pathname === "/v27.0/18000000000000001/comments") {
+    const i = Number(u.searchParams.get("after") ?? "0");
+    return { body: pages[i] };
+  }
+  return undefined;
+};
+
+const COMMENT_A = { id: "17900000000000001", text: "Line one\nline two 😀 & more", timestamp: "2026-12-20T10:00:00+0000", username: "fan_one", from: { id: "1001", username: "fan_one" }, like_count: 2, hidden: false };
+const REPLY_A = { id: "17900000000000002", text: "Thanks!", timestamp: "2026-12-20T11:00:00+0000", from: { id: "1002", username: FAKE_USERNAME }, like_count: 0, hidden: false, parent_id: "17900000000000001" };
+
+test("instagram_media_comments checks the owner, then reads comments with author, whole text and replies", async () => {
+  const h = await harness(commentsRoute(FAKE_USER_ID, [{ data: [{ ...COMMENT_A, replies: { data: [REPLY_A] } }] }]));
+  const { json, calls, isError } = await h.call("instagram_media_comments", { media_id: "18000000000000001" });
+  assert.equal(isError, false);
+  assert.deepEqual(calls.map((c) => c.url.pathname), ["/v27.0/18000000000000001", "/v27.0/18000000000000001/comments"]);
+  assert.equal(p(calls[0], "fields"), "owner");
+  assert.equal(
+    p(calls[1], "fields"),
+    "id,text,timestamp,username,from{id,username},like_count,hidden,parent_id,replies{id,text,timestamp,username,from{id,username},like_count,hidden,parent_id}"
+  );
+  assert.equal(p(calls[1], "limit"), "50");
+  assert.deepEqual(json, {
+    media_id: "18000000000000001",
+    count: 1,
+    moreAvailable: false,
+    comments: [
+      {
+        id: COMMENT_A.id, text: COMMENT_A.text, timestamp: COMMENT_A.timestamp, username: "fan_one", like_count: 2, hidden: false, from_id: "1001",
+        replies: [{ id: REPLY_A.id, text: "Thanks!", timestamp: REPLY_A.timestamp, like_count: 0, hidden: false, parent_id: REPLY_A.parent_id, username: FAKE_USERNAME, from_id: "1002" }],
+      },
+    ],
+  });
+  await h.close();
+});
+
+test("instagram_media_comments follows paging up to limit, can leave out replies, and flags more replies", async () => {
+  const next = "https://graph.facebook.com/v27.0/18000000000000001/comments?after=1";
+  const page0 = { data: [{ ...COMMENT_A, replies: { data: [REPLY_A], paging: { next: "https://graph.facebook.com/v27.0/x/replies?after=z" } } }], paging: { next } };
+  const page1 = { data: [{ ...COMMENT_A, id: "17900000000000003" }, { ...COMMENT_A, id: "17900000000000004" }] };
+  const h = await harness(commentsRoute(FAKE_USER_ID, [page0, page1]));
+  const r1 = await h.call("instagram_media_comments", { media_id: "18000000000000001", limit: 2 });
+  assert.equal(r1.calls.length, 3);
+  assert.equal(p(r1.calls[1], "limit"), "2");
+  assert.deepEqual(r1.json.comments.map((c: any) => c.id), [COMMENT_A.id, "17900000000000003"]);
+  assert.equal(r1.json.comments[0].moreRepliesAvailable, true);
+  assert.equal(r1.json.moreAvailable, false);
+  const r2 = await h.call("instagram_media_comments", { media_id: "18000000000000001", limit: 1, include_replies: false });
+  assert.ok(!p(r2.calls[1], "fields")!.includes("replies"));
+  assert.equal(r2.json.comments[0].replies, undefined);
+  assert.equal(r2.json.moreAvailable, true);
+  await h.close();
+});
+
+test("instagram_media_comments refuses another account's media before reading comments, and warns when no owner comes back", async () => {
+  const other = await harness(commentsRoute(FAKE_USER_ID_2, [{ data: [] }]));
+  const r1 = await other.call("instagram_media_comments", { media_id: "18000000000000001" });
+  assert.equal(r1.isError, true);
+  assert.match(r1.json.error, new RegExp(`belongs to Instagram account id ${FAKE_USER_ID_2}`));
+  assert.equal(r1.calls.length, 1);
+  await other.close();
+  const none = await harness(commentsRoute(undefined, [{ data: [] }]));
+  const r2 = await none.call("instagram_media_comments", { media_id: "18000000000000001" });
+  assert.equal(r2.isError, false);
+  assert.equal(r2.json.count, 0);
+  assert.ok(r2.json.warnings.some((w: string) => /did not return the owner/.test(w)));
+  await none.close();
+  const bad = await harness(commentsRoute(FAKE_USER_ID, []));
+  const r3 = await bad.call("instagram_media_comments", { media_id: "../me" });
+  assert.equal(r3.isError, true);
+  assert.equal(r3.calls.length, 0);
+  await bad.close();
+});
+
+test("a denied comment read names instagram_manage_comments", async () => {
+  const h = await harness((u) => {
+    if (u.pathname === "/v27.0/18000000000000001") return { body: { id: "18000000000000001", owner: { id: FAKE_USER_ID } } };
+    return { status: 403, body: { error: { message: "(#10) Application does not have permission for this action", code: 10 } } };
+  });
+  const { json, isError } = await h.call("instagram_media_comments", { media_id: "18000000000000001" });
+  assert.equal(isError, true);
+  assert.match(json.error, /Reading comments needs the instagram_manage_comments permission/);
+  await h.close();
+});
+
 const PUBLISH_TOOLS = new Set(["instagram_publish_image", "instagram_publish_story"]);
 const READ_TOOLS = new Set([
   "instagram_account",
@@ -1230,6 +1316,7 @@ const READ_TOOLS = new Set([
   "instagram_account_insights",
   "instagram_weekly_metrics",
   "instagram_publishing_limit",
+  "instagram_media_comments",
 ]);
 
 test("every request went to graph.facebook.com; read tools only GET; only the publish tools POST, only to /{id}/media and /{id}/media_publish; no output held the token", () => {

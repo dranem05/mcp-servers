@@ -5,8 +5,8 @@ using the
 [Instagram API with Unified Login](https://developers.facebook.com/documentation/instagram-platform/instagram-api-with-unified-login/get-started)
 on `graph.facebook.com`: account stats, recent media, live stories,
 media and account insights, weekly Monday-based totals, publishing a
-single feed image, image Story or Reel, and posting a comment on the
-account's own media.
+single feed image, image Story or Reel, reading the comments on the
+account's own media, and posting a comment on it.
 
 Every request goes to `https://graph.facebook.com`, except a Reel's video
 bytes, which go to `https://rupload.facebook.com` (see [Reels](#reels)).
@@ -29,6 +29,7 @@ aborted. Tool errors come back flagged `isError`.
 | `instagram_media_insights` | Insights for one post, reel or story. Params: `media_id`, `metrics` (optional). It first reads the media's `owner` and refuses media that belongs to a different account than the one this server reads (a token can read every account assigned to it); when Meta returns no owner, the result carries a warning that ownership could not be checked. With no metrics, it uses the media's `media_product_type` and requests a default set: `views, reach, likes, comments, shares, saved, total_interactions` for FEED and REELS (and when the type is unknown), `views, reach, replies, shares, total_interactions` for STORY. |
 | `instagram_account_insights` | Thin passthrough to `/{ig-user-id}/insights`: `metrics` (array), `period` (default `day`), `metric_type` (`total_value` or `time_series`), `since`, `until`, `breakdown`, `timeframe`. Returns Meta's `data` plus a `totals` map, and a follows/unfollows split when you ask for `follows_and_unfollows` with `breakdown: "follow_type"`. |
 | `instagram_weekly_metrics` | Totals for a Monday-based range: `views, total_interactions, likes, comments, shares, saves`, plus `follows`, `unfollows` and `net`. Params: `startMonday` (must be a Monday), `endDate` (optional, inclusive; defaults to that week's Sunday, or yesterday if the week is not over). |
+| `instagram_media_comments` | Comments on one of the account's posts or Reels, newest first: id, text (whole), timestamp, username, from_id, like_count, hidden, and each comment's replies. Params: `media_id`, `limit` (default 50, max 500), `include_replies` (default true). Reads the media's `owner` first and refuses another account's media; when Meta returns no owner, the result carries a warning. Follows the API's paging cursors (50 per page); `moreRepliesAvailable` marks a comment with more replies than Meta returned inline. Needs `instagram_manage_comments`. |
 | `instagram_publishing_limit` | Read-only. `quota_usage` (posts published in the current rolling 24 hours) and `config` (`quota_total`, `quota_duration` in seconds), from `/{ig-user-id}/content_publishing_limit`. |
 | `instagram_publish_image` | **Posts publicly.** Publishes one JPEG to the feed. Params: `image_url`, `caption` (optional), `alt_text` (optional), `dry_run` (optional, default false). See [Publishing](#publishing). |
 | `instagram_publish_story` | **Posts publicly.** Publishes one JPEG as a Story. Params: `image_url`, `dry_run` (optional, default false). No caption or alt text; passing either is refused. See [Publishing](#publishing). |
@@ -38,7 +39,7 @@ aborted. Tool errors come back flagged `isError`.
 | `instagram_publish_reel` | **Posts publicly.** Publishes a Reel container that Meta reports `FINISHED`, once. Params: `container_id`, `dry_run`. |
 | `instagram_post_comment` | **Posts publicly.** One comment on the account's own post or Reel (for example a first comment). Params: `media_id`, `message`, `dry_run`. |
 
-The first seven tools and `instagram_reel_status` only read from Meta. The publish
+The first eight tools and `instagram_reel_status` only read from Meta. The publish
 and comment tools post to the account and cannot be undone through this
 server.
 
@@ -94,7 +95,7 @@ required.
      also lists `pages_read_engagement`. Without `instagram_content_publish`, the
      publish tools return a permission error naming it and the read tools
      are unaffected.
-   - `instagram_manage_comments`: only for `instagram_post_comment`.
+   - `instagram_manage_comments`: only for `instagram_media_comments` and `instagram_post_comment`.
 3. Choose the **token expiration**. "Never" is one of the options. Note
    the date if you pick one that expires.
 4. **Use this configuration.** It asks for a redirect URL, which must be
@@ -342,6 +343,19 @@ the record checks, and returns the requests that would be sent, without
 sending any (no account lookup either; a missing `user_id` is noted). For
 a local file it also states the upload limit below for that file's size.
 
+### Scheduling
+
+Meta's content-publishing API has no scheduled publish: no
+`scheduled_publish_time` or unpublished state for Instagram media. A post
+goes out when `media_publish` is sent, and an unpublished container
+expires 24 hours after it was created. So this server does not offer
+scheduling. The nearest equivalent is to split the work in time: create
+the container and wait for `FINISHED` up to 24 hours ahead, then have a
+scheduler (cron, a scheduled agent task) call `instagram_publish_reel`
+with the container id at the chosen time. Publishing then takes one
+call, and its refusals (expired, not `FINISHED`, already published) are
+the same as for any other publish.
+
 ### Sending a local file
 
 The bytes go to
@@ -527,7 +541,7 @@ follows, `NON_FOLLOWER` is unfollows).
   response shape, and the form-encoded POST body follow Meta's
   documentation and are covered by tests with a fake `fetch`, but have
   not been run against the live API.
-- **Reels and comments:** not yet run against the live API. In
+- **Reels and posting a comment:** not yet run against the live API. In
   particular: that rupload accepts the token in the `Authorization`
   header for a Unified login token; whether a resend from offset 0 after
   an interrupted upload is accepted; Meta's reply shapes for the upload
