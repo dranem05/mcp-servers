@@ -1370,3 +1370,25 @@ test("starting an upload clears out old records of uploads that ended without a 
   assert.ok(!existsSync(path), "the old abandoned record was removed");
   assert.equal(readdirSync(h.uploadDir).length, 1);
 });
+
+test("a cancel during a stalled record read ends the call and frees the server for the next upload call", { timeout: 30_000 }, async () => {
+  const google = new FakeGoogle();
+  const file = videoFile(MiB);
+  const key = recordKey(await fileFingerprint(file, MiB));
+  const h = await harness(undefined, google);
+  mkdirSync(h.uploadDir, { recursive: true });
+  const fifo = join(h.uploadDir, `${key}.1.json`);
+  execFileSync("mkfifo", [fifo]);
+  const ac = new AbortController();
+  setTimeout(() => ac.abort(), 200);
+  try {
+    await call(h, "youtube_video_upload_continue", { filePath: file }, ac.signal).catch(() => undefined);
+    // The canceled handler must have let go well within the budget, so a
+    // continue on other content shortly after is not refused as busy.
+    await new Promise((r) => setTimeout(r, 500));
+    const other = await call(h, "youtube_video_upload_continue", { filePath: videoFile(MiB) });
+    assert.doesNotMatch(JSON.stringify(other), /still running/);
+  } finally {
+    writeFileSync(fifo, "");
+  }
+});

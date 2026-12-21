@@ -15,9 +15,44 @@ export type YouTubeReader = {
 
 export const MAX_UPLOADS_PAGE = 50;
 export const MAX_THREADS_PAGE = 100;
-// A thread carries at most a few replies inline; past that, the rest are
-// fetched with comments.list, up to this many per thread.
-export const MAX_REPLIES_PER_THREAD = 100;
+// comments.list's largest page, used to fetch a thread's replies beyond
+// the few that come inline.
+const REPLIES_PAGE = 100;
+// A read call stops making requests after this long, before an MCP
+// client's usual 60 s timeout, and returns what it has.
+export const READ_BUDGET_MS = 40_000;
+
+// What every read request is sent with: the call's cancel signal, and a
+// timeout no later than the call's deadline.
+export interface ReadLimits {
+  signal?: AbortSignal;
+  // Milliseconds from a monotonic clock.
+  clock?: () => number;
+  budgetMs?: number;
+}
+
+class ReadDeadline {
+  private readonly end: number;
+  private readonly clock: () => number;
+  constructor(private readonly limits: ReadLimits) {
+    this.clock = limits.clock ?? (() => performance.now());
+    this.end = this.clock() + (limits.budgetMs ?? READ_BUDGET_MS);
+  }
+  left(): number {
+    return this.end - this.clock();
+  }
+  // Options for one googleapis request, or undefined when no time is left.
+  options(): { signal?: AbortSignal; timeout: number } | undefined {
+    const ms = Math.floor(this.left());
+    if (ms <= 0) return undefined;
+    return { ...(this.limits.signal ? { signal: this.limits.signal } : {}), timeout: ms };
+  }
+  required(what: string): { signal?: AbortSignal; timeout: number } {
+    const o = this.options();
+    if (!o) throw new Error(`This call's time ran out before ${what}.`);
+    return o;
+  }
+}
 
 export const COMMENT_ORDERS = ["time", "relevance"] as const;
 export const MODERATION_STATUSES = ["published", "heldForReview", "likelySpam"] as const;
@@ -46,10 +81,12 @@ export interface UploadsPage {
  */
 export async function listChannelUploads(
   yt: YouTubeReader,
-  opts: { maxResults?: number; pageToken?: string }
+  opts: { maxResults?: number; pageToken?: string },
+  limits: ReadLimits = {}
 ): Promise<UploadsPage> {
   assertPageSize("maxResults", opts.maxResults, MAX_UPLOADS_PAGE);
-  const ch = await yt.channels.list({ mine: true, part: ["id", "contentDetails"] });
+  const deadline = new ReadDeadline(limits);
+  const ch = await yt.channels.list({ mine: true, part: ["id", "contentDetails"] }, deadline.required("looking up the channel"));
   const channel = ch.data.items?.[0];
   const uploadsPlaylistId = channel?.contentDetails?.relatedPlaylists?.uploads;
   if (!channel?.id || !uploadsPlaylistId) {
@@ -61,13 +98,15 @@ export async function listChannelUploads(
     part: ["snippet", "contentDetails"],
     maxResults: opts.maxResults ?? 25,
     ...(opts.pageToken ? { pageToken: opts.pageToken } : {}),
-  });
+  }, deadline.required("listing the uploads"));
   const items = page.data.items ?? [];
   const ids = items.map((it) => it.contentDetails?.videoId).filter((id): id is string => typeof id === "string");
 
   const byId = new Map<string, youtube_v3.Schema$Video>();
   if (ids.length) {
-    const vids = await yt.videos.list({ id: ids, part: ["snippet", "status", "contentDetails"], maxResults: MAX_UPLOADS_PAGE });
+    // id already bounds the result; videos.list does not support
+    // maxResults together with id.
+    const vids = await yt.videos.list({ id: ids, part: ["snippet", "status", "contentDetails"] }, deadline.required("reading the videos' status"));
     for (const v of vids.data.items ?? []) if (v.id) byId.set(v.id, v);
   }
 
@@ -126,9 +165,12 @@ export interface CommentsPage {
 /**
  * One page of a video's top-level comments, each with all its replies.
  * commentThreads.list returns only a few replies inline; when a thread
- * has more, they are fetched with comments.list (one extra request per
- * such thread). Text is requested as plain text. byChannelOwner marks
- * comments written by the video's channel.
+ * has more, they are fetched with comments.list, every page of them. If
+ * the call's time runs out or it is canceled while fetching replies, the
+ * threads fetched so far are returned and the others carry
+ * repliesComplete: false with only their inline replies. Text is
+ * requested as plain text. byChannelOwner marks comments written by the
+ * video's channel.
  */
 export async function listVideoComments(
   yt: YouTubeReader,
@@ -138,9 +180,11 @@ export async function listVideoComments(
     pageToken?: string;
     order?: (typeof COMMENT_ORDERS)[number];
     moderationStatus?: (typeof MODERATION_STATUSES)[number];
-  }
+  },
+  limits: ReadLimits = {}
 ): Promise<CommentsPage> {
   assertPageSize("maxResults", opts.maxResults, MAX_THREADS_PAGE);
+  const deadline = new ReadDeadline(limits);
   const res = await yt.commentThreads.list({
     videoId: opts.videoId,
     part: ["snippet", "replies"],
@@ -149,8 +193,9 @@ export async function listVideoComments(
     order: opts.order ?? "time",
     ...(opts.moderationStatus ? { moderationStatus: opts.moderationStatus } : {}),
     ...(opts.pageToken ? { pageToken: opts.pageToken } : {}),
-  });
+  }, deadline.required("listing the comments"));
 
+  let stoppedEarly = false;
   const warnings: string[] = [];
   const threads: Array<Record<string, unknown>> = [];
   for (const t of res.data.items ?? []) {
@@ -158,16 +203,29 @@ export async function listVideoComments(
     const top = t.snippet?.topLevelComment;
     const total = t.snippet?.totalReplyCount ?? 0;
     let replies: youtube_v3.Schema$Comment[] = t.replies?.comments ?? [];
-    if (total > replies.length && top?.id) {
-      const r = await yt.comments.list({
-        parentId: top.id,
-        part: ["snippet"],
-        maxResults: MAX_REPLIES_PER_THREAD,
-        textFormat: "plainText",
-      });
-      replies = r.data.items ?? replies;
-      if (r.data.nextPageToken) {
-        warnings.push(`Thread ${t.id} has more than ${MAX_REPLIES_PER_THREAD} replies; only the first ${MAX_REPLIES_PER_THREAD} are shown.`);
+    let complete = total <= replies.length;
+    if (!complete && top?.id && !stoppedEarly) {
+      const all: youtube_v3.Schema$Comment[] = [];
+      let pageToken: string | undefined;
+      try {
+        for (;;) {
+          const o = deadline.options();
+          if (!o || limits.signal?.aborted) throw new Error("stopped");
+          const r = await yt.comments.list(
+            { parentId: top.id, part: ["snippet"], maxResults: REPLIES_PAGE, textFormat: "plainText", ...(pageToken ? { pageToken } : {}) },
+            o
+          );
+          all.push(...(r.data.items ?? []));
+          pageToken = r.data.nextPageToken ?? undefined;
+          if (!pageToken) break;
+        }
+        replies = all;
+        complete = true;
+      } catch (e) {
+        // A request's own timeout ends it with a few milliseconds of the
+        // budget possibly left, so allow a small margin.
+        if (!(deadline.left() < 250 || limits.signal?.aborted)) throw e;
+        stoppedEarly = true;
       }
     }
     // Neither the inline replies nor comments.list has a documented order;
@@ -181,8 +239,14 @@ export async function listVideoComments(
       threadId: t.id,
       ...(top ? mark(top) : {}),
       totalReplyCount: total,
+      ...(complete ? {} : { repliesComplete: false }),
       replies: sorted.map(mark),
     });
+  }
+  if (stoppedEarly) {
+    warnings.push(
+      "The call's time ran out or it was canceled while fetching replies; threads marked repliesComplete: false show only the replies YouTube sent inline. Call again with a smaller maxResults to fetch them."
+    );
   }
 
   return {

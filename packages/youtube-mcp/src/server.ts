@@ -506,10 +506,10 @@ export function createServer(ctx: ServerContext): McpServer {
         pageToken: z.string().optional().describe("nextPageToken from a previous call"),
       },
     },
-    async ({ maxResults, pageToken }) => {
+    async ({ maxResults, pageToken }, extra) => {
       try {
         assertPageSize("maxResults", maxResults, MAX_UPLOADS_PAGE);
-        return textResult(await listChannelUploads(dataApi(), { maxResults, pageToken }));
+        return textResult(await listChannelUploads(dataApi(), { maxResults, pageToken }, { signal: extra.signal }));
       } catch (e) {
         return errorResult(e);
       }
@@ -522,7 +522,8 @@ export function createServer(ctx: ServerContext): McpServer {
       description:
         "List a video's top-level comments, newest first by default, each with all its replies: comment ID, author display name and channel ID, plain text, publish and edit times, like count, and byChannelOwner (true when the video's own channel wrote it). " +
         "Use it to confirm a posted comment or reply by reading it back. " +
-        "Threads with more replies than YouTube returns inline cost one extra request each (up to 100 replies per thread). " +
+        "Threads with more replies than YouTube returns inline cost one extra request per 100 replies. " +
+        "The call stops making requests after about 40 s or on cancel and returns what it has; threads whose replies were not all fetched carry repliesComplete: false. " +
         "moderationStatus heldForReview or likelySpam lists comments waiting for the owner's review (owner only). " +
         "Pinning is not visible here: the YouTube Data API has no field or method for pinned comments, so whether a comment is pinned can only be seen on the watch page or in YouTube Studio, and pinning is done by hand in Studio. " +
         "Costs 1 quota unit per request. Read-only.",
@@ -534,11 +535,11 @@ export function createServer(ctx: ServerContext): McpServer {
         moderationStatus: z.enum(MODERATION_STATUSES).optional().describe("published (default), heldForReview or likelySpam"),
       },
     },
-    async ({ videoId, maxResults, pageToken, order, moderationStatus }) => {
+    async ({ videoId, maxResults, pageToken, order, moderationStatus }, extra) => {
       try {
         assertVideoId("videoId", videoId);
         assertPageSize("maxResults", maxResults, MAX_THREADS_PAGE);
-        return textResult(await listVideoComments(dataApi(), { videoId, maxResults, pageToken, order, moderationStatus }));
+        return textResult(await listVideoComments(dataApi(), { videoId, maxResults, pageToken, order, moderationStatus }, { signal: extra.signal }));
       } catch (e) {
         return errorResult(e);
       }
@@ -854,7 +855,7 @@ export function createServer(ctx: ServerContext): McpServer {
         assertScope(ctx.getScopes(), VIDEO_UPLOAD_SCOPES, "Uploading a video");
 
         if (dry_run === true) {
-          await uploader.checkCanStart(file, upload_again === true, budget);
+          await uploader.checkCanStart(file, upload_again === true, budget, extra.signal);
           const req = buildSessionStart(input, file, publishAt);
           const chunkBytes = chunkBytesFor(input);
           return safeResult({

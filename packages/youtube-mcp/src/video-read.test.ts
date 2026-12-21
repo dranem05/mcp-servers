@@ -5,10 +5,10 @@ import { listChannelUploads, listVideoComments, YouTubeReader } from "./video-re
 // A fake of the googleapis client: each list method records its params and
 // answers from a canned table. Made-up ids and text throughout.
 function fakeReader(answers: Partial<Record<keyof YouTubeReader, (p: any) => any>>) {
-  const calls: Array<{ api: string; params: any }> = [];
+  const calls: Array<{ api: string; params: any; options: any }> = [];
   const make = (api: keyof YouTubeReader) => ({
-    list: async (params: any) => {
-      calls.push({ api, params });
+    list: async (params: any, options: any) => {
+      calls.push({ api, params, options });
       const fn = answers[api];
       if (!fn) throw new Error(`unexpected call to ${api}.list`);
       return { data: fn(params) };
@@ -64,6 +64,8 @@ test("uploads: lists the uploads playlist and joins each item with the video's o
   assert.equal(calls[1].params.maxResults, 3);
   assert.equal(calls[1].params.pageToken, "PREV");
   assert.deepEqual(calls[2].params.id, ["SCHEDULED01", "PUBLICVID01", "DELETEDVID1"]);
+  assert.equal(calls[2].params.maxResults, undefined, "videos.list does not support maxResults with id");
+  for (const c of calls) assert.ok(c.options.timeout > 0 && c.options.timeout <= 40_000, "each request carries the call's timeout");
 
   assert.equal(page.channelId, CH);
   assert.equal(page.nextPageToken, "NEXT");
@@ -152,8 +154,8 @@ test("comments: returns author and text for threads and replies, fetching replie
   assert.equal(page.warnings, undefined);
 });
 
-test("comments: falls back to display text when the original is not returned, and warns on a truncated reply list", async () => {
-  const { yt } = fakeReader({
+test("comments: falls back to display text when the original is not returned, and fetches every page of replies", async () => {
+  const { yt, calls } = fakeReader({
     commentThreads: () => ({
       items: [
         {
@@ -162,10 +164,54 @@ test("comments: falls back to display text when the original is not returned, an
         },
       ],
     }),
-    comments: () => ({ items: [], nextPageToken: "X" }),
+    comments: (p) =>
+      p.pageToken === "P2"
+        ? { items: [{ id: "R2", snippet: { textDisplay: "second page", publishedAt: "2026-01-02T00:00:00Z" } }] }
+        : { items: [{ id: "R1", snippet: { textDisplay: "first page", publishedAt: "2026-01-01T00:00:00Z" } }], nextPageToken: "P2" },
   });
-  const page = await listVideoComments(yt, { videoId: "AAAAAAAAAA1" });
-  assert.equal((page.threads[0] as any).text, "shown text");
-  assert.equal((page.threads[0] as any).byChannelOwner, false);
-  assert.match(page.warnings![0], /more than 100 replies/);
+  const signal = new AbortController().signal;
+  const page = await listVideoComments(yt, { videoId: "AAAAAAAAAA1" }, { signal });
+  const t = page.threads[0] as any;
+  assert.equal(t.text, "shown text");
+  assert.equal(t.byChannelOwner, false);
+  assert.deepEqual(t.replies.map((r: any) => r.text), ["first page", "second page"]);
+  assert.equal(t.repliesComplete, undefined);
+  assert.equal(page.warnings, undefined);
+  assert.deepEqual(calls.map((c) => c.params.pageToken), [undefined, undefined, "P2"]);
+  for (const c of calls) assert.equal(c.options.signal, signal, "each request carries the call's cancel signal");
+});
+
+test("comments: when time runs out while fetching replies, returns what it has and marks the threads left incomplete", async () => {
+  let now = 0;
+  const thread = (id: string) => ({
+    id,
+    snippet: { channelId: CH, totalReplyCount: 9, topLevelComment: { id: `C-${id}`, snippet: { textDisplay: id } } },
+    replies: { comments: [{ id: `inline-${id}`, snippet: { textDisplay: "inline" } }] },
+  });
+  const { yt, calls } = fakeReader({
+    commentThreads: () => ({ items: [thread("T1"), thread("T2")] }),
+    comments: () => {
+      now += 50_000; // this request uses up the call's time
+      return { items: [], nextPageToken: "MORE" };
+    },
+  });
+  const page = await listVideoComments(yt, { videoId: "AAAAAAAAAA1" }, { clock: () => now });
+  const [t1, t2] = page.threads as any[];
+  assert.equal(t1.repliesComplete, false);
+  assert.equal(t2.repliesComplete, false);
+  assert.deepEqual(t2.replies.map((r: any) => r.text), ["inline"]);
+  assert.equal(calls.filter((c) => c.api === "comments").length, 1, "no request is made after the time ran out");
+  assert.match(page.warnings![0], /time ran out or it was canceled/);
+});
+
+test("comments: an API error while fetching replies, with time left, is reported, not hidden as incomplete", async () => {
+  const { yt } = fakeReader({
+    commentThreads: () => ({
+      items: [{ id: "T1", snippet: { totalReplyCount: 9, topLevelComment: { id: "C1", snippet: {} } } }],
+    }),
+    comments: () => {
+      throw new Error("quotaExceeded");
+    },
+  });
+  await assert.rejects(listVideoComments(yt, { videoId: "AAAAAAAAAA1" }), /quotaExceeded/);
 });
