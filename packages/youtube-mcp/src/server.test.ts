@@ -53,6 +53,9 @@ const MODERATOR = "TGl2ZUNoYXRNb2RlcmF0b3JGaXh0dXJl";
 
 const refusals: Array<{ tool: string; args: Record<string, unknown>; expect: RegExp }> = [
   { tool: "youtube_video_get", args: { videoId: "bad id" }, expect: /11-character/ },
+  { tool: "youtube_comments_list", args: { videoId: "bad id" }, expect: /11-character/ },
+  { tool: "youtube_comments_list", args: { videoId: VIDEO, maxResults: 101 }, expect: /1 to 100/ },
+  { tool: "youtube_channel_uploads", args: { maxResults: 0 }, expect: /1 to 50/ },
   { tool: "youtube_video_update_metadata", args: { videoId: VIDEO }, expect: /at least one field/ },
   { tool: "youtube_video_update_metadata", args: { videoId: "x", title: "ok" }, expect: /11-character/ },
   { tool: "youtube_video_update_metadata", args: { videoId: VIDEO, title: "x".repeat(101) }, expect: /101 characters/ },
@@ -88,6 +91,8 @@ for (const { tool, args, expect } of refusals) {
 
 const validCalls: Array<{ tool: string; args: Record<string, unknown> }> = [
   { tool: "youtube_video_get", args: { videoId: VIDEO } },
+  { tool: "youtube_channel_uploads", args: { maxResults: 50 } },
+  { tool: "youtube_comments_list", args: { videoId: VIDEO, maxResults: 100, moderationStatus: "heldForReview" } },
   { tool: "youtube_video_update_metadata", args: { videoId: VIDEO, title: "A fine title" } },
   { tool: "youtube_video_set_thumbnail", args: { videoId: VIDEO, filePath: goodJpeg } },
   { tool: "youtube_broadcast_update", args: { broadcastId: VIDEO, latencyPreference: "low" } },
@@ -104,7 +109,8 @@ for (const { tool, args } of validCalls) {
   });
 }
 
-for (const { tool, args } of validCalls.filter((c) => c.tool !== "youtube_video_get")) {
+const READ_TOOLS = ["youtube_video_get", "youtube_channel_uploads", "youtube_comments_list"];
+for (const { tool, args } of validCalls.filter((c) => !READ_TOOLS.includes(c.tool))) {
   test(`${tool} refuses a read-only credential before any API call`, async () => {
     const client = await connect([READONLY]);
     const text = await callText(client, tool, args);

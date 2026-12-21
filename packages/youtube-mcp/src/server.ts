@@ -42,6 +42,15 @@ import {
 } from "./video-upload.js";
 import { buildCaptionInsert, captionsListUrl, loadCaptionFile, MAX_CAPTION_NAME_BYTES, validateCaptionInput } from "./captions.js";
 import { assertPlaylistId, playlistItemInsert, playlistItemsListUrl } from "./playlist.js";
+import {
+  assertPageSize,
+  COMMENT_ORDERS,
+  listChannelUploads,
+  listVideoComments,
+  MAX_THREADS_PAGE,
+  MAX_UPLOADS_PAGE,
+  MODERATION_STATUSES,
+} from "./video-read.js";
 
 export interface ServerContext {
   getAuth: () => YouTubeAuth;
@@ -314,7 +323,7 @@ export function createServer(ctx: ServerContext): McpServer {
     "youtube_comment_post",
     "Post a new top-level comment on a video, as the authorized channel. " +
       "There is no API to pin a comment — pinning is a YouTube Studio-only action with no `commentThreads`/`comments` equivalent in the Data API. " +
-      "If you need this comment pinned, post it here, then pin it by hand in Studio. " +
+      "If you need this comment pinned, post it here, then pin it by hand in Studio; youtube_comments_list reads the posted text back but cannot show whether it is pinned. " +
       "Requires the youtube.force-ssl OAuth scope.",
     {
       videoId: z.string().describe("Target video ID"),
@@ -458,7 +467,8 @@ export function createServer(ctx: ServerContext): McpServer {
 
   server.tool(
     "youtube_video_get",
-    "Read a video's current metadata: title, description length, categoryId, privacyStatus, publishAt, made-for-kids flags, recordingDate, channelId, and (for live or scheduled streams) liveStreamingDetails including activeLiveChatId. " +
+    "Read a video's current metadata: title, the full description text and its length, categoryId, tags, privacyStatus, publishAt, made-for-kids flags, recordingDate, channelId, and (for live or scheduled streams) liveStreamingDetails including activeLiveChatId. " +
+      "Works for private and scheduled videos of the authorized channel; to find a video's ID, use youtube_channel_uploads. " +
       "Read-only. Use it to verify any video write by reading the result back.",
     {
       videoId: z.string().describe("Target video ID"),
@@ -473,7 +483,62 @@ export function createServer(ctx: ServerContext): McpServer {
           "liveStreamingDetails",
           "contentDetails",
         ]);
-        return textResult(summarizeVideo(video));
+        return textResult({
+          ...summarizeVideo(video),
+          description: video.snippet?.description ?? undefined,
+          tags: video.snippet?.tags ?? [],
+        });
+      } catch (e) {
+        return errorResult(e);
+      }
+    }
+  );
+
+  server.registerTool(
+    "youtube_channel_uploads",
+    {
+      description:
+        "List the authorized channel's uploads, newest upload first, including private, unlisted and scheduled videos (a scheduled video shows privacyStatus private and its publishAt). " +
+        "Each entry gives videoId, title, privacyStatus, publishAt, publishedAt (the upload time for a video not yet public), uploadStatus, duration and liveBroadcastContent. " +
+        "Pass nextPageToken back as pageToken for older uploads. Costs 3 quota units per page. Read-only.",
+      inputSchema: {
+        maxResults: z.number().int().optional().describe(`Videos per page, 1-${MAX_UPLOADS_PAGE} (default 25)`),
+        pageToken: z.string().optional().describe("nextPageToken from a previous call"),
+      },
+    },
+    async ({ maxResults, pageToken }) => {
+      try {
+        assertPageSize("maxResults", maxResults, MAX_UPLOADS_PAGE);
+        return textResult(await listChannelUploads(dataApi(), { maxResults, pageToken }));
+      } catch (e) {
+        return errorResult(e);
+      }
+    }
+  );
+
+  server.registerTool(
+    "youtube_comments_list",
+    {
+      description:
+        "List a video's top-level comments, newest first by default, each with all its replies: comment ID, author display name and channel ID, plain text, publish and edit times, like count, and byChannelOwner (true when the video's own channel wrote it). " +
+        "Use it to confirm a posted comment or reply by reading it back. " +
+        "Threads with more replies than YouTube returns inline cost one extra request each (up to 100 replies per thread). " +
+        "moderationStatus heldForReview or likelySpam lists comments waiting for the owner's review (owner only). " +
+        "Pinning is not visible here: the YouTube Data API has no field or method for pinned comments, so whether a comment is pinned can only be seen on the watch page or in YouTube Studio, and pinning is done by hand in Studio. " +
+        "Costs 1 quota unit per request. Read-only.",
+      inputSchema: {
+        videoId: z.string().describe("Target video ID"),
+        maxResults: z.number().int().optional().describe(`Threads per page, 1-${MAX_THREADS_PAGE} (default 20)`),
+        pageToken: z.string().optional().describe("nextPageToken from a previous call"),
+        order: z.enum(COMMENT_ORDERS).optional().describe("time (default, newest first) or relevance"),
+        moderationStatus: z.enum(MODERATION_STATUSES).optional().describe("published (default), heldForReview or likelySpam"),
+      },
+    },
+    async ({ videoId, maxResults, pageToken, order, moderationStatus }) => {
+      try {
+        assertVideoId("videoId", videoId);
+        assertPageSize("maxResults", maxResults, MAX_THREADS_PAGE);
+        return textResult(await listVideoComments(dataApi(), { videoId, maxResults, pageToken, order, moderationStatus }));
       } catch (e) {
         return errorResult(e);
       }

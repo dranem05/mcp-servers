@@ -17,7 +17,9 @@ and live broadcasts.
 | `youtube_comment_reply` | Reply to an existing top-level comment. Write tool. |
 | `youtube_comment_update` | Edit a comment the authorized channel authored. Write tool. |
 | `youtube_video_update_description` | Replace a video's description without disturbing its other metadata. Write tool. |
-| `youtube_video_get` | Read a video's current metadata (title, description length, categoryId, privacyStatus, publishAt, made-for-kids flags, recordingDate, live-stream times and active chat ID). Read-only; use it to verify any write. |
+| `youtube_video_get` | Read a video's current metadata (title, full description text and its length, categoryId, tags, privacyStatus, publishAt, made-for-kids flags, recordingDate, live-stream times and active chat ID). Works for private and scheduled videos. Read-only; use it to verify any write. |
+| `youtube_channel_uploads` | List the authorized channel's uploads, newest first, including private, unlisted and scheduled videos, with privacy, `publishAt`, upload status and duration; paged with `pageToken`. Read-only; the way to find a video's ID without a link. |
+| `youtube_comments_list` | List a video's top-level comments with all their replies: author, author channel ID, plain text, times, likes, and whether the video's own channel wrote it. Can list comments held for review. Read-only; use it to read back a posted comment or reply. Cannot show pins (see below). |
 | `youtube_video_update_metadata` | Change any of title, privacyStatus, categoryId, selfDeclaredMadeForKids, recordingDate without disturbing anything else. Write tool. |
 | `youtube_video_set_thumbnail` | Upload a local JPEG or PNG (up to 2 MiB) as a video's custom thumbnail. Write tool. |
 | `youtube_video_upload` | Upload a local video file (resumable, in chunks), with title, description, tags, category, privacy, scheduled `publishAt`, made-for-kids and subscriber notification. Reports what YouTube stored. Write tool. |
@@ -61,7 +63,9 @@ itself, rejecting a write to a resource the channel does not own.
   comment (`comments.setModerationStatus` is comment moderation, a
   different thing — it does not pin). Pinning is a YouTube Studio-only
   action; if you need a comment pinned, post it with `youtube_comment_post`
-  and pin it by hand afterward.
+  and pin it by hand afterward. Reading does not help either: no comment
+  resource field says whether it is pinned, so `youtube_comments_list` can
+  confirm a comment's text and author but not its pin; check the watch page.
 - **`youtube_video_update_description` is a strict read-modify-write.**
   `videos.update` replaces the *entire* `snippet` part of a video resource,
   not just the fields you send — sending only a description would silently
