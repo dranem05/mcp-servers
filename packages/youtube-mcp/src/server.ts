@@ -963,8 +963,15 @@ export function createServer(ctx: ServerContext): McpServer {
         }
         if (listed.status !== 200) throw await apiError(listed, "Listing the video's caption tracks (nothing was inserted)");
         const items: any[] = (await readJson(listed))?.items ?? [];
+        // BCP-47 tags are case-insensitive, and YouTube may store a tag in a
+        // different case from the one given.
+        const wanted = language.toLowerCase();
         const same = items.find(
-          (t) => t?.snippet?.language === language && (t?.snippet?.name ?? "") === name && t?.snippet?.trackKind !== "asr"
+          (t) =>
+            typeof t?.snippet?.language === "string" &&
+            t.snippet.language.toLowerCase() === wanted &&
+            (t?.snippet?.name ?? "") === name &&
+            t?.snippet?.trackKind !== "asr"
         );
         if (same) {
           return safeResult({

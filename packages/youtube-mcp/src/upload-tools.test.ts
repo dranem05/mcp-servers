@@ -720,6 +720,15 @@ test("captions upload sends the file's exact bytes with the snippet, and a repea
   assert.equal(h.google.requests.filter((r) => r.method === "POST").length, 1);
 });
 
+test("a caption track stored with a differently cased language tag counts as the same track", async () => {
+  const h = await harness();
+  h.google.captionItems.push({ id: "existing-caption", snippet: { language: "en-US", name: "English", trackKind: "standard" } });
+  const out = await call(h, "youtube_captions_upload", { videoId: VIDEO_ID, filePath: srtFile(), language: "en-us", name: "English" });
+  assert.equal(out.inserted, false);
+  assert.equal(out.captionId, "existing-caption");
+  assert.equal(h.google.requests.filter((r) => r.method === "POST").length, 0, "no second track was inserted");
+});
+
 test("playlist add inserts once, reports a stored position that differs, and a repeat finds the item", async () => {
   const h = await harness();
   h.google.playlistStoredPosition = 4;
