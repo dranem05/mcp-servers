@@ -711,6 +711,10 @@ export class VideoUploader {
         throw new Error(`Another server process started an upload of this file's content at the same moment. Call again to see its state. ${NOTHING_SENT}`);
       }
 
+      // Records that guard nothing are cleared out now and then. This runs
+      // in the background, so slow storage never holds up the call.
+      this.deps.store.prune().catch(() => {});
+
       const notStarted = async (why: string): Promise<Error> => {
         record.state = "failed";
         record.detail = `session not started: ${why}`;

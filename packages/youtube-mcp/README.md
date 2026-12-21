@@ -193,9 +193,14 @@ itself, rejecting a write to a resource the channel does not own.
   refusal names the record file to remove by hand if the owner is known
   to have exited. When content is uploaded again
   (after a failed or abandoned upload, or with `upload_again`), the new
-  upload gets the next number `n`; earlier records, including those of
-  earlier videos, are kept. Records are not pruned. Every read and write
-  of records, and the readability check on the video file, is waited for
+  upload gets the next number `n`; earlier records stay, including those
+  of earlier videos. Records of uploads that ended without a video
+  (failed, abandoned, or expired before the last bytes were sent) are
+  removed 30 days after their last change, in the background when an
+  upload starts; records of a video that exists or may exist, and records
+  in progress, are never removed, since they are what refuses a second
+  upload of the same content. Every read and write of records, and the
+  readability check on the video file, is waited for
   only as long as the call's 45 s budget allows, so a record directory on
   storage that stops answering ends the call with a message rather than
   stalling the server. A write the call stopped waiting for still

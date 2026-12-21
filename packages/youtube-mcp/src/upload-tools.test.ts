@@ -1354,3 +1354,19 @@ test("a record read that does not finish is given up when the call's time runs o
     writeFileSync(fifo, "");
   }
 });
+
+test("starting an upload clears out old records of uploads that ended without a video", async () => {
+  const h = await harness();
+  const stale = videoFile(MiB);
+  await call(h, "youtube_video_upload", { ...BASE, filePath: stale });
+  // Make the completed record look like an old abandoned one.
+  const [name] = readdirSync(h.uploadDir);
+  const path = join(h.uploadDir, name);
+  const r = JSON.parse(readFileSync(path, "utf8"));
+  writeFileSync(path, JSON.stringify({ ...r, state: "abandoned", video: undefined, updatedAt: "2029-11-01T00:00:00Z" }));
+  h.google.reset();
+  await call(h, "youtube_video_upload", { ...BASE, filePath: videoFile(MiB) });
+  for (let i = 0; i < 200 && existsSync(path); i++) await new Promise((res) => setTimeout(res, 5));
+  assert.ok(!existsSync(path), "the old abandoned record was removed");
+  assert.equal(readdirSync(h.uploadDir).length, 1);
+});

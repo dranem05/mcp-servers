@@ -169,6 +169,18 @@ export interface StoredRecord {
   path: string;
 }
 
+// How long a record that guards nothing is kept after its last change.
+export const PRUNE_AFTER_MS = 30 * 24 * 60 * 60 * 1000;
+
+// Whether a record only describes an upload that ended without a video and
+// so refuses nothing: failed, abandoned, or expired before its last bytes
+// were sent. Records of a video that exists or may exist are what refuses
+// a second upload of the same content, so they are kept; a record still in
+// progress or starting is never prunable.
+export function guardsNothing(record: UploadRecord): boolean {
+  return record.state === "failed" || record.state === "abandoned" || (record.state === "expired" && !record.finalBytesSent);
+}
+
 const FINGERPRINT_RE = /^(\d+):([0-9a-f]{64})$/;
 const RECORD_NAME_RE = /^(\d+-[0-9a-f]{64})\.(\d+)\.json$/;
 
@@ -252,6 +264,41 @@ export class UploadStore {
     found.sort((a, b) => a.seq - b.seq);
     const newest = new Map(found.map((f) => [f.record.uploadId, f.seq]));
     return found.filter((f) => newest.get(f.record.uploadId) === f.seq);
+  }
+
+  // Removes records that guard nothing (see guardsNothing) and were last
+  // changed more than PRUNE_AFTER_MS ago. Such a record is never written
+  // again, so removing it races with no writer. Files that cannot be read
+  // or parsed are left alone. Returns the paths removed.
+  async prune(): Promise<string[]> {
+    let names: string[];
+    try {
+      names = await readdir(this.dir);
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code === "ENOENT") return [];
+      throw e;
+    }
+    const cutoff = this.now().getTime() - PRUNE_AFTER_MS;
+    const removed: string[] = [];
+    for (const name of names) {
+      if (!RECORD_NAME_RE.test(name)) continue;
+      const path = join(this.dir, name);
+      let record: UploadRecord;
+      try {
+        record = JSON.parse(await readFile(path, "utf-8"));
+      } catch {
+        continue;
+      }
+      const changed = Date.parse(record?.updatedAt);
+      if (!guardsNothing(record) || !(changed < cutoff)) continue;
+      try {
+        await unlink(path);
+        removed.push(path);
+      } catch {
+        // Already gone, or not removable; either way nothing to do.
+      }
+    }
+    return removed;
   }
 
   // Writes `record` as number `seq` for its content, only if that file does

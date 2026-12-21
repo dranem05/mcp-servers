@@ -4,7 +4,7 @@ import { spawn } from "node:child_process";
 import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { ownedByOtherLiveProcess, processStartTime, recordKey, THIS_PROCESS, UploadStore, type UploadRecord } from "./upload-state.js";
+import { ownedByOtherLiveProcess, processStartTime, PRUNE_AFTER_MS, recordKey, THIS_PROCESS, UploadStore, type UploadRecord } from "./upload-state.js";
 
 const dir = mkdtempSync(join(tmpdir(), "youtube-mcp-state-"));
 after(() => rmSync(dir, { recursive: true, force: true }));
@@ -102,4 +102,35 @@ test("ownership: this process is never 'another'; the same running instance is; 
     await new Promise((r) => child.on("exit", r));
   }
   assert.equal(await ownedByOtherLiveProcess({ pid, id: "exited" }), false);
+});
+
+test("pruning removes only old records that guard nothing; in-progress records and those of a video that exists or may exist are kept", async () => {
+  let t = Date.parse("2030-01-01T00:00:00Z");
+  const store = new UploadStore(join(dir, "prune"), () => new Date(t));
+  const states: Array<[string, Partial<UploadRecord>]> = [
+    ["failed", { state: "failed" }],
+    ["abandoned", { state: "abandoned" }],
+    ["expired-early", { state: "expired", finalBytesSent: false }],
+    ["expired-after-final-bytes", { state: "expired", finalBytesSent: true }],
+    ["completed", { state: "completed", video: { videoId: "v" } }],
+    ["completed-id-unknown", { state: "completed_id_unknown" }],
+    ["in-progress", { state: "in_progress", sessionUri: "https://example.invalid/s" }],
+    ["starting", { state: "starting" }],
+  ];
+  const old = new Map<string, string>();
+  for (const [label, extra] of states) old.set(label, (await store.create(record(fingerprint(), extra), 1))!.path);
+  // Changed just under the retention period ago: kept.
+  t += PRUNE_AFTER_MS - 60_000;
+  const recent = (await store.create(record(fingerprint(), { state: "failed" }), 1))!.path;
+  t += 120_000;
+  writeFileSync(join(store.dir, `${recordKey(fingerprint())}.1.json`), "{ not json");
+
+  const removed = (await store.prune()).sort();
+  assert.deepEqual(removed, [old.get("abandoned"), old.get("expired-early"), old.get("failed")].sort());
+  const left = new Set(readdirSync(store.dir).map((n) => join(store.dir, n)));
+  for (const label of ["expired-after-final-bytes", "completed", "completed-id-unknown", "in-progress", "starting"]) {
+    assert.ok(left.has(old.get(label)!), `${label} is kept`);
+  }
+  assert.ok(left.has(recent), "a record changed within the retention period is kept");
+  assert.equal(left.size, 7, "an unparseable file is left alone");
 });
