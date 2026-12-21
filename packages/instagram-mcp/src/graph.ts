@@ -360,7 +360,9 @@ export async function ruploadPost(
 }
 
 // Follows paging.next cursors until `max` items are collected, there is no
-// next page, or `maxPages` pages have been read. `pageTimeout` gives each
+// next page, or `maxPages` pages have been read. `truncated` is true when
+// more items exist than were returned: a next page, or items of the last
+// page read that did not fit under `max`. `pageTimeout` gives each
 // page request's timeout when it is about to be sent, so a caller with a
 // deadline can shrink it (or throw to stop).
 export async function graphGetPaged(
@@ -375,14 +377,16 @@ export async function graphGetPaged(
   const items: any[] = [];
   let url: URL | undefined = first;
   let pages = 0;
+  let dropped = false;
   while (url && items.length < max && pages < maxPages) {
     const page = await graphGet(fetchFn, url, token, pageTimeout(), scope);
     pages += 1;
     for (const item of Array.isArray(page?.data) ? page.data : []) {
       if (items.length < max) items.push(item);
+      else dropped = true;
     }
     const next = page?.paging?.next;
     url = typeof next === "string" && next ? new URL(next) : undefined;
   }
-  return { items, truncated: url !== undefined };
+  return { items, truncated: url !== undefined || dropped };
 }

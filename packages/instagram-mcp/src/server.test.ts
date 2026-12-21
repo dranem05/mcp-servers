@@ -1268,7 +1268,11 @@ test("instagram_media_comments follows paging up to limit, can leave out replies
   assert.equal(p(r1.calls[1], "limit"), "2");
   assert.deepEqual(r1.json.comments.map((c: any) => c.id), [COMMENT_A.id, "17900000000000003"]);
   assert.equal(r1.json.comments[0].moreRepliesAvailable, true);
-  assert.equal(r1.json.moreAvailable, false);
+  // The last page held one more comment than fit under limit.
+  assert.equal(r1.json.moreAvailable, true);
+  const r3 = await h.call("instagram_media_comments", { media_id: "18000000000000001", limit: 3 });
+  assert.equal(r3.json.count, 3);
+  assert.equal(r3.json.moreAvailable, false);
   const r2 = await h.call("instagram_media_comments", { media_id: "18000000000000001", limit: 1, include_replies: false });
   assert.ok(!p(r2.calls[1], "fields")!.includes("replies"));
   assert.equal(r2.json.comments[0].replies, undefined);
