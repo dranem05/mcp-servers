@@ -22,8 +22,11 @@ const REPLIES_PAGE = 100;
 // client's usual 60 s timeout, and returns what it has.
 export const READ_BUDGET_MS = 40_000;
 
-// What every read request is sent with: the call's cancel signal, and a
-// timeout no later than the call's deadline.
+// What every read request is sent with: the call's cancel signal, a
+// timeout no later than the call's deadline, and no automatic retry. A
+// retry would start over with a fresh timeout and without the signal once
+// it had fired, so it could outlast both the cancel and the deadline; a
+// caller whose call failed on a passing error can simply call again.
 export interface ReadLimits {
   signal?: AbortSignal;
   // Milliseconds from a monotonic clock.
@@ -42,12 +45,12 @@ class ReadDeadline {
     return this.end - this.clock();
   }
   // Options for one googleapis request, or undefined when no time is left.
-  options(): { signal?: AbortSignal; timeout: number } | undefined {
+  options(): { signal?: AbortSignal; timeout: number; retry: false } | undefined {
     const ms = Math.floor(this.left());
     if (ms <= 0) return undefined;
-    return { ...(this.limits.signal ? { signal: this.limits.signal } : {}), timeout: ms };
+    return { ...(this.limits.signal ? { signal: this.limits.signal } : {}), timeout: ms, retry: false };
   }
-  required(what: string): { signal?: AbortSignal; timeout: number } {
+  required(what: string): { signal?: AbortSignal; timeout: number; retry: false } {
     const o = this.options();
     if (!o) throw new Error(`This call's time ran out before ${what}.`);
     return o;

@@ -66,6 +66,7 @@ test("uploads: lists the uploads playlist and joins each item with the video's o
   assert.deepEqual(calls[2].params.id, ["SCHEDULED01", "PUBLICVID01", "DELETEDVID1"]);
   assert.equal(calls[2].params.maxResults, undefined, "videos.list does not support maxResults with id");
   for (const c of calls) assert.ok(c.options.timeout > 0 && c.options.timeout <= 40_000, "each request carries the call's timeout");
+  for (const c of calls) assert.equal(c.options.retry, false, "no request is retried past the call's cancel or deadline");
 
   assert.equal(page.channelId, CH);
   assert.equal(page.nextPageToken, "NEXT");
