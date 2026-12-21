@@ -459,6 +459,11 @@ const NEXT_CONTINUE =
 const NEXT_CHECK =
   "Call youtube_video_upload_continue with the same filePath: it asks Google about this upload and reports the video if one was created.";
 
+// How to find a video whose id was not read before its upload session
+// expired: the session can no longer answer, so only the channel can.
+const FIND_UNREAD_VIDEO =
+  "Find the video among the channel's uploads with youtube_channel_uploads (newest first) or in YouTube Studio.";
+
 function progress(n: number, total: number): string {
   return `${n} of ${total} bytes (${total === 0 ? 0 : Math.floor((n / total) * 100)}%)`;
 }
@@ -584,13 +589,16 @@ export class VideoUploader {
       if (r.state === "completed") throw new Error(`This file's content was already uploaded as video ${r.video?.videoId} (${which}). ${again}`);
       if (r.state === "completed_id_unknown") {
         throw new Error(
-          `This file's content was already uploaded (${which}); Google confirmed the video but its id has not been read yet. Call youtube_video_upload_continue with this filePath to read it. ${again}`
+          r.sessionUri
+            ? `This file's content was already uploaded (${which}); Google confirmed the video but its id has not been read yet. Call youtube_video_upload_continue with this filePath to read it. ${again}`
+            : `This file's content was already uploaded (${which}); Google confirmed the video, but its upload session expired before the id was read, so the id can no longer be read here. ${FIND_UNREAD_VIDEO} ` +
+                `To create another copy of that video from this content anyway, call again with upload_again: true. ${NOTHING_SENT}`
         );
       }
       if (r.state === "expired" && r.finalBytesSent) {
         throw new Error(
           `An earlier upload of this file's content (${which}) sent its last bytes but its session expired before Google's answer was read, so a video may exist. ` +
-            `Check the channel's uploads; to upload again anyway, call again with upload_again: true. ${NOTHING_SENT}`
+            `Check the channel's uploads (youtube_channel_uploads lists them newest first); to upload again anyway, call again with upload_again: true. ${NOTHING_SENT}`
         );
       }
     }
@@ -787,7 +795,7 @@ export class VideoUploader {
           ? {
               state: "expired",
               videoCreated: "unknown",
-              note: "The session expired after the last bytes were sent and before Google's answer was read, so a video may exist. Check the channel's uploads.",
+              note: "The session expired after the last bytes were sent and before Google's answer was read, so a video may exist. Check the channel's uploads (youtube_channel_uploads lists them newest first).",
             }
           : { state: "expired", videoCreated: false, note: "The session expired before the upload completed; no video was created. Start again with youtube_video_upload." };
       default:
@@ -832,7 +840,9 @@ export class VideoUploader {
       }
       if (r.state === "completed_id_unknown") {
         throw new Error(
-          `This upload completed (Google confirmed it) but the video's id has not been read yet; there is nothing to abandon. Call youtube_video_upload_continue with this filePath to read the id. ${NOTHING_SENT}`
+          r.sessionUri
+            ? `This upload completed (Google confirmed it) but the video's id has not been read yet; there is nothing to abandon. Call youtube_video_upload_continue with this filePath to read the id. ${NOTHING_SENT}`
+            : `This upload completed (Google confirmed it), so the video exists and there is nothing to abandon. Its upload session expired before the id was read, so the id can no longer be read here. ${FIND_UNREAD_VIDEO} ${NOTHING_SENT}`
         );
       }
       if (r.state === "starting") await refuseIfHeldElsewhere(entry);
@@ -1158,7 +1168,7 @@ function idUnknownResult(record: UploadRecord): Record<string, unknown> {
     error: `Google confirmed the upload, but the video's id could not be read from its answer (${record.detail ?? "no details"}). The video exists; its id is not known yet.`,
     next: record.sessionUri
       ? "Call youtube_video_upload_continue with the same filePath: it asks Google for the video over the same upload session and reports its id. Do not upload the file again."
-      : "The upload session has expired, so the id can no longer be read from it. Find the video in the channel's uploads (YouTube Studio lists the newest first). Do not upload the file again.",
+      : `The upload session has expired, so the id can no longer be read from it. ${FIND_UNREAD_VIDEO} Do not upload the file again.`,
   };
 }
 

@@ -1191,6 +1191,18 @@ test("property 6: when the session has expired, an unknown id stays unknown and 
   const again = await call(h, "youtube_video_upload_continue", { filePath: file });
   assert.equal(again.state, "completed_id_unknown");
   assert.ok(!allRecordsText(h).includes("FAKE-SESSION-SECRET"));
+  // With the session gone, no refusal sends the caller to continue, which
+  // can no longer read the id.
+  const n = h.google.requests.length;
+  const refused = await call(h, "youtube_video_upload", { ...BASE, filePath: file });
+  assert.match(refused.error, /youtube_channel_uploads/);
+  assert.match(refused.error, /upload_again: true/);
+  assert.doesNotMatch(refused.error, /youtube_video_upload_continue/);
+  const notAbandoned = await call(h, "youtube_video_upload_abandon", { filePath: file });
+  assert.match(notAbandoned.error, /nothing to abandon/);
+  assert.match(notAbandoned.error, /youtube_channel_uploads/);
+  assert.doesNotMatch(notAbandoned.error, /youtube_video_upload_continue/);
+  assert.equal(h.google.requests.length, n, "nothing was sent");
 });
 
 // Rewrites the owner of every record in the harness's directory.

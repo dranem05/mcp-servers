@@ -147,10 +147,12 @@ itself, rejecting a write to a resource the channel does not own.
   `state: "completed_id_unknown"`, `videoCreated: true`, with an `error`
   saying so: the session is kept, and `youtube_video_upload_continue` asks
   Google for the video again and reports its id; if the session has
-  expired by then, find the video in the channel's uploads. Such an upload
-  counts as uploaded and is never retried by itself; while its id can
-  still be read, a new upload of the content is refused even with
-  `upload_again: true`, so run `youtube_video_upload_continue` first.
+  expired by then, the id can no longer be read that way, and you should
+  find the video among the channel's uploads (`youtube_channel_uploads`).
+  Such an upload counts as uploaded and is never retried by itself; while
+  its id can still be read, a new upload of the content is refused even
+  with `upload_again: true`, so run `youtube_video_upload_continue` first.
+  Once the session has expired, `upload_again: true` creates another copy.
 - **No silent second upload; uploads are identified by content.** A file's
   content fingerprint is its size plus a SHA-256 of its first and last MiB.
   Uploads are recorded and found by that fingerprint only; the path is
