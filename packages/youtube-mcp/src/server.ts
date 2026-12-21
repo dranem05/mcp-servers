@@ -825,7 +825,7 @@ export function createServer(ctx: ServerContext): McpServer {
     {
       description:
         "Carry on, or find out the outcome of, an upload that youtube_video_upload started for this file. " +
-        "It first asks Google how many bytes it holds, then sends the rest from there while the call's time allows. " +
+        "It sends the rest from the byte Google last confirmed while the call's time allows. When the answer to the last request was not read (a timeout, a dropped connection, a cancel), it first asks Google how many bytes it holds and carries on from there. " +
         "If the upload had in fact completed (for example the last response was lost), it reports the video without sending anything. " +
         BUDGET_NOTE +
         RESULT_NOTE +

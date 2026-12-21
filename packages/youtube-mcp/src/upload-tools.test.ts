@@ -370,6 +370,23 @@ test("an upload longer than one call's budget returns progress, and later calls 
   assert.match(dup.error, /already uploaded as video FAKEVIDEO01/);
 });
 
+test("after a call that stopped cleanly, continue sends the next chunk at once, and its description and next step say so", async () => {
+  const h = await harness();
+  h.google.msPerChunk = 20_000;
+  const file = videoFile(3 * MiB);
+  const first = await call(h, "youtube_video_upload", { ...BASE, filePath: file });
+  assert.equal(first.bytesConfirmed, MiB);
+  assert.doesNotMatch(first.next, /\(it first asks Google how much it holds\)/);
+  assert.match(first.next, /from the byte Google last confirmed/);
+  const n = h.google.requests.length;
+  await call(h, "youtube_video_upload_continue", { filePath: file });
+  assert.equal(h.google.requests[n].headers["Content-Range"], `bytes ${MiB}-${2 * MiB - 1}/${3 * MiB}`, "no status query first");
+  const { tools } = await h.client.listTools();
+  const description = tools.find((t) => t.name === "youtube_video_upload_continue")!.description!;
+  assert.doesNotMatch(description, /It first asks Google how many bytes it holds, then/);
+  assert.match(description, /When the answer to the last request was not read/);
+});
+
 test("a network error mid-chunk is resumed from the byte Google reports, in the same call", async () => {
   const h = await harness();
   h.google.chunkFaults = [undefined, "partial-then-throw"];

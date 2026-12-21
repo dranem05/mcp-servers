@@ -454,7 +454,8 @@ export interface UploaderDeps {
 // to do next.
 export type VideoCreated = true | false | "unknown";
 
-const NEXT_CONTINUE = "Call youtube_video_upload_continue with the same filePath to send the rest (it first asks Google how much it holds).";
+const NEXT_CONTINUE =
+  "Call youtube_video_upload_continue with the same filePath to send the rest from the byte Google last confirmed (it first asks Google how much it holds when that is not known).";
 const NEXT_CHECK =
   "Call youtube_video_upload_continue with the same filePath: it asks Google about this upload and reports the video if one was created.";
 

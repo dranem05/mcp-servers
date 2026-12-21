@@ -120,10 +120,11 @@ itself, rejecting a write to a resource the channel does not own.
   the file in chunks (4 MiB by default; `chunkSizeMiB` 1-64 for a slow or
   fast link) while the budget lasts. If the file is not all sent, the
   result says `state: "in_progress"` with the bytes Google has confirmed,
-  and `youtube_video_upload_continue` with the same `filePath` carries on:
-  it first asks Google how many bytes it holds (so a chunk cut off by a
-  timeout, a dropped connection or a cancel is resumed from the right
-  byte), then sends the rest. Up to 3 consecutive failures (no response, or
+  and `youtube_video_upload_continue` with the same `filePath` carries on
+  from the byte Google last confirmed. When the answer to the last request
+  was not read (a chunk cut off by a timeout, a dropped connection or a
+  cancel), it first asks Google how many bytes it holds, so the upload is
+  resumed from the right byte. Up to 3 consecutive failures (no response, or
   HTTP 500/502/503/504) are retried within a call from Google's reported
   position; after that the call stops and the next one resumes. A chunk
   still in flight when the call's time runs out is aborted. Whether Google
