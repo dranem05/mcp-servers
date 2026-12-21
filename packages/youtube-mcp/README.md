@@ -194,7 +194,12 @@ itself, rejecting a write to a resource the channel does not own.
   to have exited. When content is uploaded again
   (after a failed or abandoned upload, or with `upload_again`), the new
   upload gets the next number `n`; earlier records, including those of
-  earlier videos, are kept. Records are not pruned.
+  earlier videos, are kept. Records are not pruned. Every read and write
+  of records, and the readability check on the video file, is waited for
+  only as long as the call's 45 s budget allows, so a record directory on
+  storage that stops answering ends the call with a message rather than
+  stalling the server. A write the call stopped waiting for still
+  completes, and this process applies its later writes after it.
 - **The upload session address is a secret, kept on disk only.** Anyone
   holding a resumable session's address can write to that upload, so it is
   never returned in a result or error; results and errors also have the

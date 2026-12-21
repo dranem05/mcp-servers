@@ -4,7 +4,7 @@ import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFile
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { randomBytes } from "node:crypto";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { createServer } from "./server.js";
@@ -1320,4 +1320,37 @@ test("a different file of the same size and modification time put at the path be
   assert.equal(out.state, "in_progress");
   assert.equal(out.videoCreated, false);
   assert.match(out.error, /changed during this call/);
+});
+
+test("a record read that does not finish is given up when the call's time runs out, and the call says so", { skip: process.platform === "win32", timeout: 20_000 }, async () => {
+  const google = new FakeGoogle();
+  const file = videoFile(MiB);
+  const key = recordKey(await fileFingerprint(file, MiB));
+  // The fingerprint reads leave 200 ms of the call's time.
+  const readAt: ReadAt = async (path, position, length) => {
+    google.now = 45_000 - 200;
+    const { open } = await import("node:fs/promises");
+    const fh = await open(path, "r");
+    try {
+      const buf = Buffer.alloc(length);
+      await fh.read(buf, 0, length, position);
+      return buf;
+    } finally {
+      await fh.close();
+    }
+  };
+  const h = await harness(undefined, google, { readAt });
+  // A record file that blocks its reader, as a record on storage that
+  // stops answering does.
+  mkdirSync(h.uploadDir, { recursive: true });
+  const fifo = join(h.uploadDir, `${key}.1.json`);
+  execFileSync("mkfifo", [fifo]);
+  try {
+    const out = await call(h, "youtube_video_upload_continue", { filePath: file });
+    assert.match(out.error, /time ran out while reading the upload records\. Nothing was sent/);
+    assert.equal(google.requests.length, 0);
+  } finally {
+    // Unblocks the read still waiting in the background.
+    writeFileSync(fifo, "");
+  }
 });

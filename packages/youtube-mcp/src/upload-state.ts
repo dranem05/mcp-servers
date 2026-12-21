@@ -179,11 +179,31 @@ export function recordKey(fingerprint: string): string {
   return `${m[1]}-${m[2]}`;
 }
 
+// Record writes made by this process, per directory, chained in the order
+// they were made. A caller may stop waiting for a write (its call's time ran
+// out) while the write still completes in the background; chaining keeps a
+// later write from landing before it, and a read waits for every earlier
+// write, so this process always reads back what it last wrote.
+const writeChains = new Map<string, Promise<void>>();
+
 export class UploadStore {
   constructor(
     readonly dir: string,
     private readonly now: () => Date = () => new Date()
   ) {}
+
+  // Runs `work` after every write already queued for this directory.
+  private queued<T>(work: () => Promise<T>): Promise<T> {
+    const result = (writeChains.get(this.dir) ?? Promise.resolve()).then(work);
+    writeChains.set(
+      this.dir,
+      result.then(
+        () => {},
+        () => {}
+      )
+    );
+    return result;
+  }
 
   private async ensureDir(): Promise<void> {
     await mkdir(this.dir, { recursive: true, mode: 0o700 });
@@ -196,6 +216,7 @@ export class UploadStore {
   // record of a session.
   async history(fingerprint: string): Promise<StoredRecord[]> {
     const key = recordKey(fingerprint);
+    await writeChains.get(this.dir);
     let names: string[];
     try {
       names = await readdir(this.dir);
@@ -238,11 +259,15 @@ export class UploadStore {
   // record is written in full to a temporary file and then hard-linked into
   // place, which fails if the name exists, so no reader ever sees a partly
   // written record.
-  async create(record: UploadRecord, seq: number): Promise<StoredRecord | undefined> {
+  create(record: UploadRecord, seq: number): Promise<StoredRecord | undefined> {
+    return this.queued(() => this.createNow(record, seq));
+  }
+
+  private async createNow(record: UploadRecord, seq: number): Promise<StoredRecord | undefined> {
     await this.ensureDir();
     const path = join(this.dir, `${recordKey(record.fingerprint)}.${seq}.json`);
     record.updatedAt = this.now().toISOString();
-    const tmp = await this.writeTemp(path, record);
+    const tmp = await this.writeTemp(path, JSON.stringify(record, null, 2));
     try {
       await link(tmp, path);
     } catch (e) {
@@ -254,16 +279,20 @@ export class UploadStore {
     return { record, seq, path };
   }
 
-  // Rewrites a record this process owns.
-  async save(entry: StoredRecord): Promise<void> {
+  // Rewrites a record this process owns. The record's content is taken
+  // now, not when the queued write runs.
+  save(entry: StoredRecord): Promise<void> {
     entry.record.updatedAt = this.now().toISOString();
-    const tmp = await this.writeTemp(entry.path, entry.record);
-    try {
-      await rename(tmp, entry.path);
-    } catch (e) {
-      await unlink(tmp).catch(() => {});
-      throw e;
-    }
+    const text = JSON.stringify(entry.record, null, 2);
+    return this.queued(async () => {
+      const tmp = await this.writeTemp(entry.path, text);
+      try {
+        await rename(tmp, entry.path);
+      } catch (e) {
+        await unlink(tmp).catch(() => {});
+        throw e;
+      }
+    });
   }
 
   // Makes this process the owner of an upload whose owner has exited.
@@ -271,15 +300,17 @@ export class UploadStore {
   // upload of the same content, first.
   async takeOver(entry: StoredRecord): Promise<StoredRecord | undefined> {
     const record: UploadRecord = { ...entry.record, owner: await thisOwner() };
-    const taken = await this.create(record, entry.seq + 1);
-    if (!taken) return undefined;
-    await unlink(entry.path).catch(() => {});
-    return taken;
+    return this.queued(async () => {
+      const taken = await this.createNow(record, entry.seq + 1);
+      if (!taken) return undefined;
+      await unlink(entry.path).catch(() => {});
+      return taken;
+    });
   }
 
-  private async writeTemp(target: string, record: UploadRecord): Promise<string> {
+  private async writeTemp(target: string, text: string): Promise<string> {
     const tmp = `${target}.${process.pid}.${randomUUID()}.tmp`;
-    await writeFile(tmp, JSON.stringify(record, null, 2), { mode: 0o600, flag: "wx" });
+    await writeFile(tmp, text, { mode: 0o600, flag: "wx" });
     await chmod(tmp, 0o600);
     return tmp;
   }

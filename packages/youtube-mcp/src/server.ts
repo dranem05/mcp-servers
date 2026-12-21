@@ -789,7 +789,7 @@ export function createServer(ctx: ServerContext): McpServer {
         assertScope(ctx.getScopes(), VIDEO_UPLOAD_SCOPES, "Uploading a video");
 
         if (dry_run === true) {
-          await uploader.checkCanStart(file, upload_again === true);
+          await uploader.checkCanStart(file, upload_again === true, budget);
           const req = buildSessionStart(input, file, publishAt);
           const chunkBytes = chunkBytesFor(input);
           return safeResult({

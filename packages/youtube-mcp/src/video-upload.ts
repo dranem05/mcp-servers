@@ -77,6 +77,12 @@ export class UploadBudget {
     return this.end - FINISH_RESERVE_MS - this.clock();
   }
 
+  // Milliseconds left until the call must have returned, the reserve
+  // included. Writing the upload record is what the reserve is for.
+  leftToEnd(): number {
+    return this.end - this.clock();
+  }
+
   // The timeout for a request: `capMs`, cut to the time left, rounded down
   // to a whole millisecond. Undefined when less than MIN_REQUEST_MS is left,
   // meaning the request must not be started.
@@ -101,6 +107,8 @@ export class UploadBudget {
 }
 
 const NOTHING_SENT = "Nothing was sent.";
+
+const NEVER_CANCELED = new AbortController().signal;
 
 // Gets an access token within the call's budget and adds it to `secrets`
 // for redaction. The OAuth client may refresh the token over the network,
@@ -137,12 +145,20 @@ export class CallLimitError extends Error {
 /**
  * Waits for `work` no longer than the call's budget allows and not past a
  * cancel. Used for reads of the video file, which can block for a long
- * time (a file kept in cloud storage is fetched on first read). The work
- * itself is not stopped, but the call moves on and reports why.
+ * time (a file kept in cloud storage is fetched on first read), and for
+ * reads and writes of upload records. The work itself is not stopped, but
+ * the call moves on and reports why. With `toEnd`, the wait may use the
+ * reserve at the end of the budget too.
  */
-export async function withinBudget<T>(work: () => Promise<T>, budget: UploadBudget, signal: AbortSignal, what: string): Promise<T> {
+export async function withinBudget<T>(
+  work: () => Promise<T>,
+  budget: UploadBudget,
+  signal: AbortSignal,
+  what: string,
+  toEnd = false
+): Promise<T> {
   if (signal.aborted) throw new CallLimitError(true, `The call was canceled before ${what}.`);
-  const ms = Math.floor(budget.left());
+  const ms = Math.floor(toEnd ? budget.leftToEnd() : budget.left());
   if (ms <= 0) throw new CallLimitError(false, `This call's time ran out before ${what}.`);
   const p = work();
   p.catch(() => {});
@@ -271,8 +287,9 @@ export async function inspectVideoFile(
   }
   if (!st.isFile()) throw new Error(`Video path is not a regular file: ${filePath}. ${NOTHING_SENT}`);
   try {
-    await access(realPath, constants.R_OK);
-  } catch {
+    await withinBudget(() => access(realPath, constants.R_OK), budget, signal, "checking the video file is readable");
+  } catch (e) {
+    if (e instanceof CallLimitError) throw new Error(`${e.message} ${NOTHING_SENT}`);
     throw new Error(`Video file is not readable by this server: ${filePath}. ${NOTHING_SENT}`);
   }
   if (st.size === 0) throw new Error(`Video file is empty: ${filePath}. ${NOTHING_SENT}`);
@@ -536,18 +553,32 @@ export class VideoUploader {
     }
   }
 
+  // Waits for a read or write of upload records within the call's time,
+  // reserve included. A cancel does not cut it short: a record write that
+  // has begun is better finished. A write given up on still completes in
+  // the background, after which the store applies later writes in order.
+  private disk<T>(budget: UploadBudget, what: string, work: () => Promise<T>): Promise<T> {
+    return withinBudget(work, budget, NEVER_CANCELED, what, true);
+  }
+
   // Every record for this content, with any session URI added to the
   // secrets to redact.
-  async history(file: VideoFile): Promise<StoredRecord[]> {
-    const found = await this.deps.store.history(file.fingerprint);
+  async history(file: VideoFile, budget: UploadBudget): Promise<StoredRecord[]> {
+    let found: StoredRecord[];
+    try {
+      found = await this.disk(budget, "reading the upload records", () => this.deps.store.history(file.fingerprint));
+    } catch (e) {
+      if (e instanceof CallLimitError) throw new Error(`${e.message} ${NOTHING_SENT}`);
+      throw e;
+    }
     for (const f of found) if (f.record.sessionUri) this.deps.secrets.add(f.record.sessionUri);
     return found;
   }
 
   // The current record for the content of `file`. Throws when there is
   // none: a record is found by content only, never by path.
-  private async current(file: VideoFile): Promise<StoredRecord> {
-    const latest = (await this.history(file)).at(-1);
+  private async current(file: VideoFile, budget: UploadBudget): Promise<StoredRecord> {
+    const latest = (await this.history(file, budget)).at(-1);
     if (!latest) {
       throw new Error(
         `No upload of this file's content is recorded on this server. Uploads are found by content (size and a hash of the first and last MiB), not by path, so a different file now at this path, or a file whose start or end changed, is not matched. ${NOTHING_SENT}`
@@ -558,11 +589,17 @@ export class VideoUploader {
 
   // Makes this process the owner of the record, taking it over when its
   // owner has exited; refuses while another live process owns it.
-  private async own(entry: StoredRecord): Promise<StoredRecord> {
+  private async own(entry: StoredRecord, budget: UploadBudget): Promise<StoredRecord> {
     const owner = entry.record.owner;
     if (owner.id === THIS_PROCESS.id) return entry;
     await refuseIfHeldElsewhere(entry);
-    const taken = await this.deps.store.takeOver(entry);
+    let taken: StoredRecord | undefined;
+    try {
+      taken = await this.disk(budget, "taking the upload over", () => this.deps.store.takeOver(entry));
+    } catch (e) {
+      if (e instanceof CallLimitError) throw new Error(`${e.message} ${NOTHING_SENT}`);
+      throw e;
+    }
     if (!taken) throw new Error(`Another server process took over this upload, or started a new one of the same content, at the same moment. Call again. ${NOTHING_SENT}`);
     return taken;
   }
@@ -610,8 +647,8 @@ export class VideoUploader {
   }
 
   // The dry-run check for a new upload.
-  async checkCanStart(file: VideoFile, uploadAgain: boolean): Promise<void> {
-    await this.refuseStart(file, uploadAgain, await this.history(file));
+  async checkCanStart(file: VideoFile, uploadAgain: boolean, budget: UploadBudget): Promise<void> {
+    await this.refuseStart(file, uploadAgain, await this.history(file, budget));
   }
 
   private token(budget: UploadBudget): Promise<string> {
@@ -629,7 +666,7 @@ export class VideoUploader {
     return this.run(async (hold) => {
       hold(file);
       if (signal.aborted) throw new Error(`The call was canceled before anything was sent. No video was created.`);
-      const history = await this.history(file);
+      const history = await this.history(file, budget);
       await this.refuseStart(file, uploadAgain, history);
       if (budget.requestTimeout(SESSION_START_TIMEOUT_MS) === undefined) {
         throw new Error(`This call's time ran out before the upload session could be started. ${NOTHING_SENT}`);
@@ -662,9 +699,15 @@ export class VideoUploader {
       // Recorded before the request, so a cut-off call still leaves a trace.
       // The create is exclusive: if another process started this content
       // since the history was read, this call is refused.
-      const entry = await this.deps.store.create(record, (history.at(-1)?.seq ?? 0) + 1);
+      let entry: StoredRecord | undefined;
+      try {
+        entry = await this.disk(budget, "recording the upload", () => this.deps.store.create(record, (history.at(-1)?.seq ?? 0) + 1));
+      } catch (e) {
+        if (e instanceof CallLimitError) throw new Error(`${e.message} ${NOTHING_SENT}`);
+        throw e;
+      }
       if (!entry) {
-        await this.refuseStart(file, uploadAgain, await this.history(file));
+        await this.refuseStart(file, uploadAgain, await this.history(file, budget));
         throw new Error(`Another server process started an upload of this file's content at the same moment. Call again to see its state. ${NOTHING_SENT}`);
       }
 
@@ -672,7 +715,7 @@ export class VideoUploader {
         record.state = "failed";
         record.detail = `session not started: ${why}`;
         try {
-          await this.deps.store.save(entry);
+          await this.disk(budget, "recording the upload", () => this.deps.store.save(entry));
         } catch {
           // Left as "starting", which also means no video bytes were sent.
         }
@@ -715,7 +758,7 @@ export class VideoUploader {
       record.sessionUri = location;
       record.state = "in_progress";
       try {
-        await this.deps.store.save(entry);
+        await this.disk(budget, "recording the upload session", () => this.deps.store.save(entry));
       } catch (e) {
         throw await notStarted(`the session could not be recorded: ${e instanceof Error ? e.message : String(e)}`);
       }
@@ -743,7 +786,7 @@ export class VideoUploader {
   dryContinue(filePath: string, budget: UploadBudget, signal: AbortSignal): Promise<Record<string, unknown>> {
     return this.run(async () => {
       const file = await inspectVideoFile(filePath, budget, signal, this.deps.readAt);
-      const entry = await this.current(file);
+      const entry = await this.current(file, budget);
       const { record } = entry;
       const recorded = VideoUploader.settledResult(record) ?? {
         state: record.state,
@@ -812,11 +855,11 @@ export class VideoUploader {
     return this.run(async (hold) => {
       const file = await inspectVideoFile(filePath, budget, signal, this.deps.readAt);
       hold(file);
-      let entry = await this.current(file);
+      let entry = await this.current(file, budget);
       if (entry.record.state === "starting") await refuseIfHeldElsewhere(entry);
       const settled = VideoUploader.settledResult(entry.record);
       if (settled) return settled;
-      entry = await this.own(entry);
+      entry = await this.own(entry, budget);
       const record = entry.record;
       if (record.state === "completed_id_unknown") {
         const token = await this.token(budget);
@@ -838,7 +881,7 @@ export class VideoUploader {
     return this.run(async (hold) => {
       const file = await inspectVideoFile(filePath, budget, signal, this.deps.readAt);
       hold(file);
-      let entry = await this.current(file);
+      let entry = await this.current(file, budget);
       const r = entry.record;
       if (r.state === "completed") {
         throw new Error(`This upload completed as video ${r.video?.videoId}; there is nothing to abandon. ${NOTHING_SENT}`);
@@ -854,7 +897,7 @@ export class VideoUploader {
       if (r.state !== "in_progress") {
         return { ...VideoUploader.settledResult(r), note: `Nothing to abandon: this upload is already ${r.state}.` };
       }
-      entry = await this.own(entry);
+      entry = await this.own(entry, budget);
       const record = entry.record;
       // While no request carrying the last byte has gone out, the upload
       // cannot have completed, so it can be dropped without asking Google.
@@ -874,7 +917,7 @@ export class VideoUploader {
       record.state = "abandoned";
       delete record.sessionUri;
       record.finalBytesSent = false;
-      await this.deps.store.save(entry);
+      await this.disk(budget, "recording the abandoned upload", () => this.deps.store.save(entry));
       return {
         state: "abandoned",
         videoCreated: false,
@@ -899,7 +942,7 @@ export class VideoUploader {
     file: VideoFile
   ): Promise<Record<string, unknown>> {
     const record = entry.record;
-    const save = () => this.deps.store.save(entry);
+    const save = () => this.disk(budget, "writing the upload record", () => this.deps.store.save(entry));
     const uri = record.sessionUri;
     if (!uri) throw new Error("This upload has no session recorded. Abandon it and start again.");
     this.deps.secrets.add(uri);
@@ -964,7 +1007,15 @@ export class VideoUploader {
             const before = { offsetKnown: record.offsetKnown, finalBytesSent: record.finalBytesSent };
             record.offsetKnown = false;
             if (end === record.sizeBytes) record.finalBytesSent = true;
-            await save();
+            try {
+              await save();
+            } catch (e) {
+              // The chunk is not sent, so the result reports the upload as
+              // it was. The record on disk errs the other way at worst,
+              // which the next call resolves with a status query.
+              Object.assign(record, before);
+              throw e;
+            }
             // Checked last, immediately before the chunk is sent, so all the
             // time this call has spent so far is counted. A chunk carrying
             // the last byte is what completes, and so publishes, the video.
@@ -1143,6 +1194,7 @@ export class VideoUploader {
       }
     } catch (e) {
       lastError = e instanceof Error ? e.message : String(e);
+      if (e instanceof CallLimitError) return stop(e.canceled ? "the call was canceled" : "this call's time ran out");
       return stop("an unexpected error stopped the call");
     }
   }
