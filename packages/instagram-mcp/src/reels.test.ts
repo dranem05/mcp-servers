@@ -812,6 +812,51 @@ test("a retry container shows the first container's Reel: the search starts at t
   await h.close();
 });
 
+test("a retry container is not called ready while an earlier container with the same caption has an unknown outcome", async () => {
+  const B = "17900000000000777";
+  const { h } = await liveHarness({ body: { data: [] } });
+  await h.call("instagram_reel_create", { video_url: VIDEO_URL, caption: LIVE.caption });
+  await h.call("instagram_publish_reel", { container_id: CONTAINER_ID });
+  store(h.dir).add({ container_id: B, account_id: FAKE_USER_ID, created_at: new Date(NOW.getTime() + 2 * 60_000).toISOString(), source: "url", caption: LIVE.caption });
+  const r = await h.call("instagram_reel_status", { container_id: B });
+  assert.match(r.json.meaning, new RegExp(`^Ready to publish with instagram_publish_reel\\. But container ${CONTAINER_ID}, with the same caption, had a publish request sent at .* whose outcome is unknown.*could post the same Reel twice.*before publishing this one\\.$`));
+  await h.close();
+});
+
+test("when both the status and the media list fail, the call is an error and keeps the save-token command", async () => {
+  const route = reelRoute({ publish: () => { throw timeoutError(); } });
+  let fail = false;
+  const h = await harness((u, c) => {
+    if (fail && c.method === "GET" && (u.pathname === CONTAINER_PATH || u.pathname === MEDIA_PATH)) {
+      return { status: 400, body: { error: { message: "Error validating access token", code: 190 } } };
+    }
+    return route(u, c);
+  });
+  await h.call("instagram_reel_create", { video_url: VIDEO_URL, caption: LIVE.caption });
+  await h.call("instagram_publish_reel", { container_id: CONTAINER_ID });
+  fail = true;
+  const r = await h.call("instagram_reel_status", { container_id: CONTAINER_ID });
+  assert.equal(r.isError, true, r.text);
+  assert.match(r.json.error, /Could not read the status of container/);
+  assert.match(r.json.error, /save-token --slug test/);
+  await h.close();
+});
+
+test("a blocked container recorded on another account is not called ready to publish", async () => {
+  const { h, state } = await liveHarness({ body: { data: [] } });
+  await h.call("instagram_reel_create", { video_url: VIDEO_URL, caption: LIVE.caption });
+  await h.call("instagram_publish_reel", { container_id: CONTAINER_ID });
+  const file = join(reelRecordDir(h.dir, "test"), `${CONTAINER_ID}.json`);
+  const rec = JSON.parse(readFileSync(file, "utf-8"));
+  rec.account_id = FAKE_USER_ID_2;
+  writeFileSync(file, JSON.stringify(rec));
+  state.status = "FINISHED";
+  const r = await h.call("instagram_reel_status", { container_id: CONTAINER_ID });
+  assert.match(r.json.meaning, /outcome is unknown/);
+  assert.doesNotMatch(r.json.meaning, /Ready to publish/);
+  await h.close();
+});
+
 test("several Reels with the caption are all listed, the earliest first", async () => {
   const { h } = await liveHarness({ body: { data: [
     { ...LIVE, id: "18000000000000302", timestamp: "2026-06-25T15:05:00+0000", permalink: "https://www.instagram.com/reel/TWO/" },

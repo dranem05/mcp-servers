@@ -471,7 +471,7 @@ attempt; a damaged one leaves it open.
   minutes before that container was created (for clock differences);
   those published after it come first, oldest first. The status read and
   the media read run independently, so one failing does not hide the
-  other.
+  other; a call that could read neither is an error.
 - **One set of words for the same facts.** `meaning` comes from Meta's
   status, the container's publish state and that list, in this order:
   1. A Reel with the caption is live: `A Reel with this caption is live:
@@ -485,7 +485,11 @@ attempt; a damaged one leaves it open.
      creating a new Reel. Meta's listing can lag behind a publish, so "not
      seen yet" is never advice to post again.
   4. Otherwise, what the status means (processing, ready, failed,
-     expired).
+     expired), followed, when another container on the account with the
+     same caption has a publish whose outcome is unknown, by a warning
+     that its Reel may only be lagging and that publishing this one could
+     post the same Reel twice: check the account first. The status tool
+     only warns; it does not stop the publish.
 
   The caption (empty when none) is stored in each container's record. A
   record without one, or with an empty caption, is not searched.

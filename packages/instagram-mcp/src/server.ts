@@ -1376,7 +1376,8 @@ export function createServer(ctx: ServerContext): McpServer {
               ),
           own ? readLive(rec!, id, token, liveTimeout, signal) : Promise.resolve(undefined),
         ]);
-        if (!statusResult.ok && !live) {
+        // Nothing read at all is an error, so the client sees it as one.
+        if (!statusResult.ok && !(live && live.checked)) {
           throw withMessage((statusResult as any).error, `Could not read the status of container ${container_id}: ${statusResult.reason}`);
         }
         const s = statusResult.ok ? statusResult.value : undefined;
@@ -1385,7 +1386,9 @@ export function createServer(ctx: ServerContext): McpServer {
           container_id,
           status_code: s ? s.shown : "not read",
           ...(s?.status !== undefined ? { status: s.status } : {}),
-          meaning: rec && own ? reelAdvice(rec.publish, status, live, statusMeaning(s?.code, rec)) : s ? statusMeaning(s.code, rec) : `Meta's status could not be read (${(statusResult as { reason: string }).reason}).`,
+          meaning: rec
+            ? reelAdvice(rec.publish, status, live, statusMeaning(s?.code, rec), own ? earlierUnknown(rec) : [])
+            : statusMeaning(s?.code, rec),
           ...(live ? { live_check: live } : {}),
         };
         if (rec) out.recorded = describe(rec);
@@ -1400,6 +1403,24 @@ export function createServer(ctx: ServerContext): McpServer {
       }
     }
   );
+
+  // Other containers on the same account and with the same caption whose
+  // publish outcome is unknown, oldest attempt first.
+  function earlierUnknown(rec: ReelView): Array<{ container_id: string; sent_at: string }> {
+    if (rec.caption === undefined || normalizeCaption(rec.caption) === "") return [];
+    const caption = normalizeCaption(rec.caption);
+    let all: ReelView[];
+    try {
+      all = reels.all().reels;
+    } catch {
+      return [];
+    }
+    return all
+      .filter((r) => r.container_id !== rec.container_id && r.account_id === rec.account_id && r.caption !== undefined && normalizeCaption(r.caption) === caption)
+      .filter((r) => publishBlocked(r.publish) && !r.publish.published && r.publish.attempt)
+      .map((r) => ({ container_id: r.container_id, sent_at: r.publish.attempt!.sent_at }))
+      .sort((a, b) => a.sent_at.localeCompare(b.sent_at));
+  }
 
   // Reads the account's recent media and lists the Reels with the
   // container's caption, published since the earliest container this server

@@ -239,8 +239,17 @@ export type StatusRead = { read: true; code?: string } | { read: false; reason: 
 //   2. This server's publish request got a media id back.
 //   3. A publish request's outcome is unknown: Meta's PUBLISHED settles it;
 //      otherwise say what was and was not seen, and never invite a repost.
-//   4. Otherwise the status's own meaning.
-export function reelAdvice(p: PublishState, status: StatusRead, live: LiveCheck | undefined, lifecycle: string): string {
+//   4. Another container with the same caption has a publish whose outcome
+//      is unknown (`earlier`): its Reel may only be lagging, so say so
+//      before this one is published.
+//   5. Otherwise the status's own meaning.
+export function reelAdvice(
+  p: PublishState,
+  status: StatusRead,
+  live: LiveCheck | undefined,
+  lifecycle: string,
+  earlier: ReadonlyArray<{ container_id: string; sent_at: string }> = []
+): string {
   if (live?.checked && live.matches.length > 0) {
     const [first, ...rest] = live.matches;
     const link = (m: ReelMatch) => m.permalink ?? `media ${m.media_id}`;
@@ -263,8 +272,15 @@ export function reelAdvice(p: PublishState, status: StatusRead, live: LiveCheck 
         : `Recent media could not be checked (${live.reason}). `;
     return `A publish request was sent at ${p.attempt!.sent_at} and its outcome is unknown. ${seen}${listed}${UNKNOWN_NEXT}`;
   }
-  if (!status.read) return `Meta's status could not be read (${status.reason}). Call instagram_reel_status again.`;
-  return lifecycle;
+  const meaning = status.read ? lifecycle : `Meta's status could not be read (${status.reason}). Call instagram_reel_status again.`;
+  if (earlier.length > 0) {
+    const e = earlier[0];
+    return (
+      `${meaning} But container ${e.container_id}, with the same caption, had a publish request sent at ${e.sent_at} whose outcome is unknown, and its Reel may not show in recent media yet. ` +
+      "Publishing this one could post the same Reel twice: if no Reel with this caption shows after about 10 minutes, check the account in the Instagram app before publishing this one."
+    );
+  }
+  return meaning;
 }
 
 // Meta's ISO 8601 time with a +0000-style offset, in ms; undefined when it
