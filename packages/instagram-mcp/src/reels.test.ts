@@ -819,7 +819,10 @@ test("a retry container is not called ready while an earlier container with the 
   await h.call("instagram_publish_reel", { container_id: CONTAINER_ID });
   store(h.dir).add({ container_id: B, account_id: FAKE_USER_ID, created_at: new Date(NOW.getTime() + 2 * 60_000).toISOString(), source: "url", caption: LIVE.caption });
   const r = await h.call("instagram_reel_status", { container_id: B });
-  assert.match(r.json.meaning, new RegExp(`^Ready to publish with instagram_publish_reel\\. But container ${CONTAINER_ID}, with the same caption, had a publish request sent at .* whose outcome is unknown.*could post the same Reel twice.*before publishing this one\\.$`));
+  assert.match(r.json.meaning, new RegExp(`^Ready to publish with instagram_publish_reel\\. But container ${CONTAINER_ID}, with the same caption, had a publish request sent at .* whose outcome is unknown.*could post the same Reel twice.*before publishing this one or creating a new Reel\\.$`));
+  // On a container that cannot be published, the warning still covers a new Reel.
+  const r2 = reelAdvice({}, { read: true, code: "EXPIRED" }, { checked: true, matches: [], more: false }, "It can no longer be published. Create a new Reel.", [{ container_id: "1", sent_at: "t" }]);
+  assert.match(r2, /check the account in the Instagram app before publishing this one or creating a new Reel\.$/);
   await h.close();
 });
 

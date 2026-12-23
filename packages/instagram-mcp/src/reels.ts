@@ -277,7 +277,7 @@ export function reelAdvice(
     const e = earlier[0];
     return (
       `${meaning} But container ${e.container_id}, with the same caption, had a publish request sent at ${e.sent_at} whose outcome is unknown, and its Reel may not show in recent media yet. ` +
-      "Publishing this one could post the same Reel twice: if no Reel with this caption shows after about 10 minutes, check the account in the Instagram app before publishing this one."
+      "Publishing this one or creating a new Reel could post the same Reel twice: if no Reel with this caption shows after about 10 minutes, check the account in the Instagram app before publishing this one or creating a new Reel."
     );
   }
   return meaning;

@@ -487,8 +487,9 @@ attempt; a damaged one leaves it open.
   4. Otherwise, what the status means (processing, ready, failed,
      expired), followed, when another container on the account with the
      same caption has a publish whose outcome is unknown, by a warning
-     that its Reel may only be lagging and that publishing this one could
-     post the same Reel twice: check the account first. The status tool
+     that its Reel may only be lagging and that publishing this one or
+     creating a new Reel could post the same Reel twice: check the account
+     before publishing this one or creating a new Reel. The status tool
      only warns; it does not stop the publish.
 
   The caption (empty when none) is stored in each container's record. A
