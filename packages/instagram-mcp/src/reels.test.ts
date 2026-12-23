@@ -699,9 +699,10 @@ test("matchPublishedReel finds the Reel by caption and time: line endings and ou
     reel("7", "2026-12-29T17:40:00+0000"),
     { id: 8, timestamp: "2026-12-29T17:40:00+0000", media_product_type: "REELS", caption: "Line one\nline two" },
   ];
-  // Within 5 minutes before creation still counts (clock differences); 10 minutes before does not.
-  assert.deepEqual(matchPublishedReel(media, "Line one\nline two", created).map((m) => m.media_id), ["2", "4", "5"]);
-  assert.deepEqual(matchPublishedReel(media, undefined, created).map((m) => m.media_id), ["7"]);
+  // After creation first, oldest first; within 5 minutes before creation (clock differences) after them; 10 minutes before not at all.
+  assert.deepEqual(matchPublishedReel(media, "Line one\nline two", created).map((m) => m.media_id), ["4", "5", "2"]);
+  assert.deepEqual(matchPublishedReel(media, "Line one\nline two", created, new Set(["4"])).map((m) => m.media_id), ["5", "2"]);
+  assert.deepEqual(matchPublishedReel(media, "", created).map((m) => m.media_id), ["7"]);
   assert.deepEqual(matchPublishedReel(media, "Something else", created), []);
   assert.deepEqual(matchPublishedReel(media, "Line one\nline two", "not a date"), []);
   assert.equal(parseMetaTime("2026-12-15T17:01:24+0000"), Date.parse("2026-12-15T17:01:24Z"));
@@ -730,6 +731,10 @@ test("after a lost publish result, instagram_reel_status finds the live Reel by 
     { found: true, media_id: "18000000000000300", permalink: "https://www.instagram.com/reel/LIVE/" }
   );
   assert.match(st.json.live_check.note, /recorded the container as published/);
+  // Nothing in the same result still calls the outcome unknown or suggests posting again.
+  assert.match(st.json.meaning, /recorded it as published as media 18000000000000300.*cannot be published again/);
+  assert.equal(st.json.publish_outcome, undefined);
+  assert.doesNotMatch(st.text, /outcome is unknown|creating a new Reel/);
   assert.equal(outcome(h.dir), "published");
   assert.equal(store(h.dir).get(CONTAINER_ID)!.publish.published!.media_id, "18000000000000300");
   const again = await h.call("instagram_publish_reel", { container_id: CONTAINER_ID });
@@ -744,7 +749,8 @@ test("after a lost publish result, instagram_reel_status finds the live Reel by 
 test("when the Reel is not in recent media yet, or recent media cannot be read, the container stays blocked and nothing is published", async () => {
   for (const [recent, found, note] of [
     [{ body: { data: [{ id: "18000000000000300", caption: "another caption", timestamp: "2026-06-25T15:00:40+0000", media_product_type: "REELS" }] } }, false, /Not live yet.*check again in a minute or two.*still will not publish/],
-    [{ body: { data: [], paging: { next: "https://graph.facebook.com/v27.0/x/media?after=1" } } }, false, /Not live yet.*there are more/],
+    [{ body: { data: [], paging: { next: "https://graph.facebook.com/v27.0/x/media?after=1" } } }, false, /^Not live yet[^]*still will not publish this container\.$/],
+    [{ body: { data: Array.from({ length: 50 }, (_, i) => ({ id: `1800000000000${1000 + i}`, caption: "x", timestamp: "2026-06-25T15:00:40+0000", media_product_type: "REELS" })), paging: { next: "https://graph.facebook.com/v27.0/x/media?after=1" } } }, false, /newest 50 posts.*there may be more/],
     [{ status: 500, body: { error: { message: "Service unavailable", code: 2 } } }, "not checked", /could not be read.*again/],
   ] as const) {
     let sent = 0;
@@ -762,6 +768,56 @@ test("when the Reel is not in recent media yet, or recent media cannot be read, 
     assert.equal(sent, 1);
     await h.close();
   }
+});
+
+test("a Reel already recorded as another container's is not credited to this one", async () => {
+  const caption = "Same caption";
+  const OTHER = "17900000000000777";
+  const recent = { body: { data: [{ id: "18000000000000301", caption, timestamp: "2026-06-25T15:01:00+0000", media_product_type: "REELS" }] } };
+  const h = await harness(reelRoute({ publish: () => { throw timeoutError(); }, recent }));
+  await h.call("instagram_reel_create", { video_url: VIDEO_URL, caption });
+  await h.call("instagram_publish_reel", { container_id: CONTAINER_ID });
+  const st = store(h.dir);
+  st.add({ container_id: OTHER, account_id: FAKE_USER_ID, created_at: NOW.toISOString(), source: "url", caption });
+  st.markPublished(OTHER, "18000000000000301");
+  const r = await h.call("instagram_reel_status", { container_id: CONTAINER_ID });
+  assert.equal(r.json.live_check.found, false, r.text);
+  assert.equal(outcome(h.dir), "unknown");
+  await h.close();
+});
+
+test("a record without a stored caption is not matched against recent media", async () => {
+  const recent = { body: { data: [{ id: "18000000000000400", timestamp: "2026-06-25T15:01:00+0000", media_product_type: "REELS" }] } };
+  const h = await harness(reelRoute({ publish: () => { throw timeoutError(); }, recent }));
+  await h.call("instagram_reel_create", { video_url: VIDEO_URL, caption: "Real caption" });
+  const file = join(reelRecordDir(h.dir, "test"), `${CONTAINER_ID}.json`);
+  const rec = JSON.parse(readFileSync(file, "utf-8"));
+  delete rec.caption;
+  writeFileSync(file, JSON.stringify(rec));
+  await h.call("instagram_publish_reel", { container_id: CONTAINER_ID });
+  const r = await h.call("instagram_reel_status", { container_id: CONTAINER_ID });
+  assert.equal(r.json.live_check.found, "not checked");
+  assert.match(r.json.live_check.note, /does not hold its caption/);
+  assert.equal(r.calls.some((c) => c.url.pathname === MEDIA_PATH), false);
+  assert.equal(outcome(h.dir), "unknown");
+  await h.close();
+});
+
+test("a container recorded PUBLISHED without a media id: the found Reel is reported without claiming it was recorded", async () => {
+  const caption = "Cap";
+  const recent = { body: { data: [{ id: "18000000000000300", caption, timestamp: "2026-06-25T15:01:00+0000", media_product_type: "REELS", permalink: "https://www.instagram.com/reel/LIVE/" }] } };
+  let statuses = ["FINISHED"];
+  const route = reelRoute({ publish: () => { throw timeoutError(); }, recent });
+  const h = await harness((u, c) => (c.method === "GET" && u.pathname === CONTAINER_PATH ? { body: { status_code: statuses[0], id: CONTAINER_ID } } : route(u, c)));
+  await h.call("instagram_reel_create", { video_url: VIDEO_URL, caption });
+  await h.call("instagram_publish_reel", { container_id: CONTAINER_ID });
+  statuses = ["PUBLISHED"];
+  const r = await h.call("instagram_reel_status", { container_id: CONTAINER_ID });
+  assert.equal(r.json.live_check.found, true);
+  assert.equal(r.json.live_check.permalink, "https://www.instagram.com/reel/LIVE/");
+  assert.match(r.json.live_check.note, /already recorded as published, without this media id/);
+  assert.doesNotMatch(r.json.live_check.note, /This server recorded/);
+  await h.close();
 });
 
 test("several matching Reels: the earliest is recorded and the rest are listed", async () => {

@@ -189,23 +189,34 @@ export function normalizeCaption(text: string): string {
 
 // The account's Reels, among `media`, that could be the container's: a
 // REELS item published no earlier than CLOCK_SLACK_MS before the container
-// was created, whose caption equals the container's (both normalized; a
-// container without a caption matches only a Reel without one). Oldest
-// first. Meta's timestamps look like 2026-12-15T17:01:24+0000.
-export function matchPublishedReel(media: MediaItem[], caption: string | undefined, createdAt: string): ReelMatch[] {
-  const from = Date.parse(createdAt) - CLOCK_SLACK_MS;
+// was created, whose caption equals the container's (both normalized; an
+// empty caption matches only a Reel without one), and whose id is not in
+// `exclude` (Reels already known to be other containers'). Those published
+// after the container was created come first, oldest first; those inside
+// the slack before it follow. Meta's timestamps look like
+// 2026-12-15T17:01:24+0000.
+export function matchPublishedReel(media: MediaItem[], caption: string, createdAt: string, exclude: ReadonlySet<string> = new Set()): ReelMatch[] {
+  const created = Date.parse(createdAt);
+  const from = created - CLOCK_SLACK_MS;
   if (Number.isNaN(from)) return [];
-  const want = normalizeCaption(caption ?? "");
+  const want = normalizeCaption(caption);
   const out: ReelMatch[] = [];
   for (const m of media) {
-    if (typeof m?.id !== "string" || m.media_product_type !== "REELS" || typeof m.timestamp !== "string") continue;
+    if (typeof m?.id !== "string" || exclude.has(m.id) || m.media_product_type !== "REELS" || typeof m.timestamp !== "string") continue;
     const at = parseMetaTime(m.timestamp);
     if (at === undefined || at < from) continue;
     const got = normalizeCaption(typeof m.caption === "string" ? m.caption : "");
     if (got !== want) continue;
     out.push({ media_id: m.id, ...(typeof m.permalink === "string" ? { permalink: m.permalink } : {}), timestamp: m.timestamp });
   }
-  return out.sort((a, b) => parseMetaTime(a.timestamp)! - parseMetaTime(b.timestamp)!);
+  const key = (m: ReelMatch) => {
+    const at = parseMetaTime(m.timestamp)!;
+    return [at < created ? 1 : 0, at];
+  };
+  return out.sort((a, b) => {
+    const [ka, kb] = [key(a), key(b)];
+    return ka[0] - kb[0] || ka[1] - kb[1];
+  });
 }
 
 // Meta's ISO 8601 time with a +0000-style offset, in ms; undefined when it
@@ -234,8 +245,9 @@ export interface ReelRecord {
   upload?: Exclude<UploadState, "complete">;
   // How many upload requests for this container got no reply in time.
   upload_timeouts?: number;
-  // The caption sent with the container, to find the Reel among recent
-  // media when a publish result was lost.
+  // The caption sent with the container ("" for none), to find the Reel
+  // among recent media when a publish result was lost. Absent in a record
+  // that did not store it, which makes that search impossible.
   caption?: string;
 }
 
@@ -419,8 +431,10 @@ export class ReelRecords {
     this.create(this.file(id, ".uploaded"), { at: this.now().toISOString() });
   }
 
-  markPublished(id: string, mediaId?: string): void {
-    this.create(this.file(id, ".published"), { at: this.now().toISOString(), ...(mediaId ? { media_id: mediaId } : {}) });
+  // False when the container was already marked published (the marker is
+  // never changed, so an earlier one without a media id keeps lacking it).
+  markPublished(id: string, mediaId?: string): boolean {
+    return this.create(this.file(id, ".published"), { at: this.now().toISOString(), ...(mediaId ? { media_id: mediaId } : {}) });
   }
 
   // Claims the next publish attempt, before media_publish is sent. Returns

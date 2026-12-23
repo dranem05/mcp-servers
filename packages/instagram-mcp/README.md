@@ -463,20 +463,24 @@ attempt; a damaged one leaves it open.
   also sends one `GET /{ig-user-id}/media` with `since` set 5 minutes
   before the container was created and `limit=50`, and looks for a
   `REELS` item whose caption equals the one the container was created with
-  (line endings unified and outer whitespace dropped) and whose timestamp
+  (line endings unified and outer whitespace dropped), whose timestamp
   is at most 5 minutes before the container's creation, to allow for clock
-  differences. The result's `live_check` then says:
+  differences, and which is not already recorded as another container's
+  Reel. Reels published after the container was created are preferred,
+  oldest first. The result's `live_check` then says:
   - `found: true`, with `media_id`, `permalink` and `timestamp` (the
-    earliest match; any others are in `other_matches`). The container is
-    recorded as published.
+    best match; any others are in `other_matches`). The container is
+    recorded as published (if it already was, without a media id, the
+    note says so; a marker is never changed).
   - `found: false`: not live yet. Meta's listing can lag behind a publish,
     so check again in a minute or two. If it stays not live, post it by
     creating a new Reel.
-  - `found: "not checked"`: recent media could not be read in this call.
+  - `found: "not checked"`: recent media could not be read in this call,
+    or the container's record holds no caption to match.
 
-  The caption is stored in the container's record for this. A Reel with
-  the same caption posted another way after the container was created
-  would also match.
+  The caption (empty when none) is stored in the container's record for
+  this. A Reel with the same caption posted another way after the
+  container was created would also match.
 - **One upload, one publish and one comment at a time** per server.
 
 ### Comments

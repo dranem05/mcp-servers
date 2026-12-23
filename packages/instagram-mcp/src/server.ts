@@ -933,6 +933,9 @@ export function createServer(ctx: ServerContext): McpServer {
         }
         return "Meta is still processing the video. Check again in about a minute (Meta suggests once a minute, for up to 5 minutes).";
       case "FINISHED":
+        if (rec?.publish.published) {
+          return `This server has recorded it as published${rec.publish.published.media_id ? ` as media ${rec.publish.published.media_id}` : ""}; Meta's status has not caught up yet. It cannot be published again.`;
+        }
         return rec && publishBlocked(rec.publish)
           ? `Ready, but a publish request was already sent for it and its outcome is unknown, so this server will not publish it. ${UNKNOWN_NEXT}`
           : "Ready to publish with instagram_publish_reel.";
@@ -1185,7 +1188,7 @@ export function createServer(ctx: ServerContext): McpServer {
             created_at: ctx.now().toISOString(),
             source: file ? "file" : "url",
             ...(file ? { video_path: file.path, file_size: file.size, file_mtime_ms: file.mtimeMs, upload: "not started" as const } : {}),
-            ...(caption !== undefined ? { caption } : {}),
+            caption: caption ?? "",
           };
           try {
             reels.add(rec);
@@ -1380,7 +1383,8 @@ export function createServer(ctx: ServerContext): McpServer {
           status_code: s.shown,
           ...(s.status !== undefined ? { status: s.status } : {}),
           meaning: statusMeaning(s.code, rec),
-          ...(resolved ? { publish_outcome: resolved } : {}),
+          // A Reel found live supersedes the "outcome unknown" text.
+          ...(resolved && liveCheck?.found !== true ? { publish_outcome: resolved } : {}),
           ...(liveCheck ? { live_check: liveCheck } : {}),
         };
         if (rec) out.recorded = describe(rec);
@@ -1419,6 +1423,9 @@ export function createServer(ctx: ServerContext): McpServer {
   // publishes. Meta's listing can lag behind a publish, so finding nothing
   // is reported as "not live yet", not as "not published".
   async function findLiveReel(rec: ReelView, accountId: string, token: string, budget: CallBudget, signal: AbortSignal): Promise<Record<string, unknown>> {
+    if (rec.caption === undefined) {
+      return { found: "not checked", note: "This container's record does not hold its caption, so it cannot be matched against recent media. Check instagram_recent_media by hand." };
+    }
     const timeout = budget.requestTimeout(LIVE_CHECK_TIMEOUT_MS);
     if (signal.aborted || timeout === undefined) {
       return { found: "not checked", note: "This call had no time left to read recent media. Call instagram_reel_status again." };
@@ -1437,9 +1444,19 @@ export function createServer(ctx: ServerContext): McpServer {
       return { found: "not checked", note: `Recent media could not be read: ${messageOf(e)}. Call instagram_reel_status again.` };
     }
     const media = Array.isArray(body?.data) ? body.data : [];
-    const matches = matchPublishedReel(media, rec.caption, rec.created_at);
+    // Reels already recorded as another container's are not this one's.
+    const others = new Set(
+      reels
+        .all()
+        .reels.filter((r) => r.container_id !== rec.container_id && r.publish.published?.media_id)
+        .map((r) => r.publish.published!.media_id!)
+    );
+    const matches = matchPublishedReel(media, rec.caption, rec.created_at, others);
     if (matches.length === 0) {
-      const more = typeof body?.paging?.next === "string" ? ` Only the newest ${media.length} posts since the container was created were checked; there are more.` : "";
+      const more =
+        typeof body?.paging?.next === "string" && media.length >= LIVE_CHECK_LIMIT
+          ? ` Only the newest ${media.length} posts since the container was created were checked; there may be more.`
+          : "";
       return {
         found: false,
         note:
@@ -1450,8 +1467,9 @@ export function createServer(ctx: ServerContext): McpServer {
     const first = matches[0];
     let note = `Live: a Reel with this container's caption was published at ${first.timestamp}.`;
     try {
-      reels.markPublished(rec.container_id, first.media_id);
-      note += " This server recorded the container as published.";
+      note += reels.markPublished(rec.container_id, first.media_id)
+        ? " This server recorded the container as published."
+        : " The container was already recorded as published, without this media id.";
     } catch (e) {
       note += ` Recording it as published failed (${messageOf(e)}); the container stays blocked anyway.`;
     }
