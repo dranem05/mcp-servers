@@ -6,6 +6,7 @@ import { dirname, join } from "node:path";
 import {
   assertVideoId,
   buildMetadataUpdate,
+  buildPublishTimeUpdate,
   MetadataChanges,
   omittedFieldResetWarnings,
   recordingDateForRequest,
@@ -310,4 +311,32 @@ test("reset warnings: only parts actually sent are checked", () => {
   const titleOnly = omittedFieldResetWarnings(buildMetadataUpdate(video, { title: "x" }));
   assert.equal(titleOnly.length, 1);
   assert.match(titleOnly[0], /defaultAudioLanguage/);
+});
+
+test("buildPublishTimeUpdate sets or clears publishAt and re-sends every other writable status field", () => {
+  const video = loadFixture().items[1];
+  assert.equal(video.status.privacyStatus, "private");
+  const set = buildPublishTimeUpdate(video, "2031-01-05T17:00:00.000Z");
+  assert.deepEqual(set.part, ["status"]);
+  const sent = wire(set.requestBody).status;
+  assert.equal(sent.publishAt, "2031-01-05T17:00:00.000Z");
+  for (const key of STATUS_OUTPUT_ONLY) assert.ok(!(key in sent), `${key} is output-only and not sent`);
+  for (const [key, value] of Object.entries(video.status)) {
+    if (key === "publishAt" || STATUS_OUTPUT_ONLY.includes(key)) continue;
+    assert.deepEqual(sent[key], value, `${key} is re-sent unchanged`);
+  }
+  assert.deepEqual(loadFixture().items[1], video, "the input is not mutated");
+
+  // Clearing must put an explicit null on the wire: an omitted publishAt
+  // keeps the schedule.
+  const cleared = wire(buildPublishTimeUpdate(video, null).requestBody).status;
+  assert.ok("publishAt" in cleared);
+  assert.equal(cleared.publishAt, null);
+});
+
+test("buildPublishTimeUpdate refuses a video that is not private", () => {
+  const video = { ...liveVideo, status: { ...liveVideo.status, privacyStatus: "public" } };
+  assert.throws(() => buildPublishTimeUpdate(video, "2031-01-05T17:00:00Z"), /applies only to a private video.*set privacyStatus to private/);
+  assert.throws(() => buildPublishTimeUpdate(video, null), /no schedule to clear/);
+  assert.throws(() => buildPublishTimeUpdate({ id: "AAAAAAAAAA1" }, null), /no status/);
 });

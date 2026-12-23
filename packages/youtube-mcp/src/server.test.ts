@@ -53,6 +53,10 @@ const MODERATOR = "TGl2ZUNoYXRNb2RlcmF0b3JGaXh0dXJl";
 
 const refusals: Array<{ tool: string; args: Record<string, unknown>; expect: RegExp }> = [
   { tool: "youtube_video_get", args: { videoId: "bad id" }, expect: /11-character/ },
+  { tool: "youtube_video_set_publish_time", args: { videoId: "bad id", publishAt: null }, expect: /11-character/ },
+  { tool: "youtube_video_set_publish_time", args: { videoId: VIDEO, publishAt: "2031-01-05 17:00" }, expect: /ISO 8601/ },
+  { tool: "youtube_video_set_publish_time", args: { videoId: VIDEO, publishAt: "2001-01-05T17:00:00Z" }, expect: /in the past/ },
+  { tool: "youtube_video_set_publish_time", args: { videoId: VIDEO, publishAt: new Date(Date.now() + 60_000).toISOString() }, expect: /less than 2 minutes/ },
   { tool: "youtube_comments_list", args: { videoId: "bad id" }, expect: /11-character/ },
   { tool: "youtube_comments_list", args: { videoId: VIDEO, maxResults: 101 }, expect: /1 to 100/ },
   { tool: "youtube_channel_uploads", args: { maxResults: 0 }, expect: /1 to 50/ },
@@ -94,6 +98,8 @@ const validCalls: Array<{ tool: string; args: Record<string, unknown> }> = [
   { tool: "youtube_channel_uploads", args: { maxResults: 50 } },
   { tool: "youtube_comments_list", args: { videoId: VIDEO, maxResults: 100, moderationStatus: "heldForReview" } },
   { tool: "youtube_video_update_metadata", args: { videoId: VIDEO, title: "A fine title" } },
+  { tool: "youtube_video_set_publish_time", args: { videoId: VIDEO, publishAt: "2031-01-05T17:00:00Z" } },
+  { tool: "youtube_video_set_publish_time", args: { videoId: VIDEO, publishAt: null } },
   { tool: "youtube_video_set_thumbnail", args: { videoId: VIDEO, filePath: goodJpeg } },
   { tool: "youtube_broadcast_update", args: { broadcastId: VIDEO, latencyPreference: "low" } },
   { tool: "youtube_chat_moderator_add", args: { broadcastId: VIDEO, channelId: CHANNEL } },

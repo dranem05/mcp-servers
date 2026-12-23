@@ -177,7 +177,7 @@ export function buildMetadataUpdate(video: youtube_v3.Schema$Video, changes: Met
       changes.privacyStatus !== "private"
     ) {
       throw new Error(
-        `Video ${video.id} is scheduled to publish at ${video.status.publishAt}. Setting privacyStatus to ${changes.privacyStatus} would cancel that schedule; clear or change the schedule in YouTube Studio first.`
+        `Video ${video.id} is scheduled to publish at ${video.status.publishAt}. Setting privacyStatus to ${changes.privacyStatus} would cancel that schedule; clear it first with youtube_video_set_publish_time.`
       );
     }
     const status = writableStatus(video.status);
@@ -277,4 +277,31 @@ export function summarizeVideo(video: youtube_v3.Schema$Video): Record<string, u
         }
       : {}),
   };
+}
+
+/**
+ * Builds a videos.update request that sets or clears a video's scheduled
+ * publish time, re-sending every other writable status field unchanged
+ * (videos.update replaces the status part whole). `publishAt` is the UTC
+ * time to send, or null to clear the schedule: the API keeps an existing
+ * publishAt when the field is merely left out, so clearing must send null.
+ * A schedule applies only to a private video, which YouTube makes public
+ * at publishAt; a video that is not private is refused. `video` must come
+ * from videos.list with the status part. Does not mutate its input.
+ */
+export function buildPublishTimeUpdate(video: youtube_v3.Schema$Video, publishAt: string | null): VideosUpdateRequest {
+  if (!video.id) throw new Error("The video resource has no id; refusing to build an update.");
+  if (!video.status) {
+    throw new Error(`videos.list returned no status for ${video.id}; refusing to update without a status to preserve.`);
+  }
+  if (video.status.privacyStatus !== "private") {
+    throw new Error(
+      `Video ${video.id} is ${video.status.privacyStatus}. A publish time applies only to a private video, which YouTube makes public at that time` +
+        (publishAt === null ? ", so there is no schedule to clear." : "; set privacyStatus to private first with youtube_video_update_metadata.") +
+        " Nothing was changed."
+    );
+  }
+  const status = writableStatus(video.status);
+  status.publishAt = publishAt;
+  return { part: ["status"], requestBody: { id: video.id, status } };
 }

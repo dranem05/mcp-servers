@@ -78,6 +78,9 @@ class FakeGoogle {
   captionItems: any[] = [];
   playlistItems: any[] = [];
   playlistStoredPosition: number | undefined = undefined;
+  // When set, the playlist listing does not show items yet, as YouTube's
+  // can for a few seconds after an insert.
+  playlistListLags = false;
   captionBody: Buffer | undefined;
   // When set, chunk PUTs answer with this error body (to check redaction).
   chunkErrorBody: string | undefined;
@@ -207,7 +210,8 @@ class FakeGoogle {
     }
     if (u.pathname === "/youtube/v3/playlistItems" && init.method === "GET") {
       const vid = u.searchParams.get("videoId");
-      return response(200, {}, JSON.stringify({ items: this.playlistItems.filter((i) => i.snippet.resourceId.videoId === vid) }));
+      const listed = this.playlistListLags ? [] : this.playlistItems;
+      return response(200, {}, JSON.stringify({ items: listed.filter((i) => i.snippet.resourceId.videoId === vid) }));
     }
     if (u.pathname === "/youtube/v3/playlistItems" && init.method === "POST") {
       const req = JSON.parse(init.body as string);
@@ -1391,4 +1395,29 @@ test("a cancel during a stalled record read ends the call and frees the server f
   } finally {
     writeFileSync(fifo, "");
   }
+});
+
+test("a playlist add repeated while YouTube's listing still lags reports the item this server added, without a duplicate", async () => {
+  const wall = { t: Date.parse("2030-01-01T00:00:00Z") };
+  const google = new FakeGoogle();
+  google.playlistListLags = true;
+  const h = await harness(undefined, google, { wall });
+  const args = { videoId: VIDEO_ID, playlistId: "PLfakefakefakefake01" };
+  const first = await call(h, "youtube_playlist_add", args);
+  assert.equal(first.inserted, true);
+  const again = await call(h, "youtube_playlist_add", args);
+  assert.equal(again.inserted, false);
+  assert.equal(again.alreadyInPlaylist, true);
+  assert.equal(again.playlistItemId, "fake-playlist-item-1");
+  assert.match(again.note, /does not show it yet/);
+  assert.equal(google.requests.filter((r) => r.method === "POST").length, 1, "no duplicate was inserted");
+
+  // Another playlist is not covered by this add.
+  const other = await call(h, "youtube_playlist_add", { videoId: VIDEO_ID, playlistId: "PLfakefakefakefake02" });
+  assert.equal(other.inserted, true);
+
+  // Past the window, the listing alone decides.
+  wall.t += 11 * 60_000;
+  const later = await call(h, "youtube_playlist_add", args);
+  assert.equal(later.inserted, true);
 });

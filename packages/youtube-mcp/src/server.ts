@@ -7,6 +7,7 @@ import { buildUpdatedSnippet, MAX_DESCRIPTION_LENGTH } from "./video-snippet.js"
 import {
   assertVideoId,
   buildMetadataUpdate,
+  buildPublishTimeUpdate,
   omittedFieldResetWarnings,
   PRIVACY_STATUSES,
   summarizeVideo,
@@ -32,6 +33,7 @@ import {
   inspectVideoFile,
   MAX_CHUNK_MIB,
   MAX_TAGS_LENGTH,
+  parseZonedDateTime,
   PUBLISH_AT_MIN_LEAD_MS,
   ReadAt,
   tokenWithin,
@@ -600,6 +602,78 @@ export function createServer(ctx: ServerContext): McpServer {
     }
   );
 
+  // How far ahead a new publish time must be, so a typo or a stale clock
+  // never schedules a video into the past, which would publish it at once.
+  const SET_PUBLISH_TIME_MIN_LEAD_MS = 2 * 60_000;
+
+  server.tool(
+    "youtube_video_set_publish_time",
+    "Set, change or clear the scheduled publish time (status.publishAt) of a private video of the authorized channel. YouTube keeps a scheduled video private until that time, then makes it public. " +
+      "publishAt takes an ISO 8601 date-time with a timezone at least 2 minutes ahead; null clears the schedule and leaves the video private. " +
+      "Every other status field is re-sent unchanged (videos.update replaces the status part whole). The result reports the publish time before and the one in the update's response, and says if it differs from what was asked. " +
+      "YouTube's reads and answers can lag a write to the same video made a few seconds earlier, so leave about 15 s between writes to one video, and when the result says it differs, check again with youtube_video_get after that long. " +
+      "Refuses a video that is not private (public or unlisted videos have no schedule), a video the authorized channel does not own, and a malformed or near or past time. Costs 50 quota units plus 2 for the reads (video and channel). " +
+      "Requires a write-capable OAuth scope (youtube, youtube.force-ssl, or youtubepartner).",
+    {
+      videoId: z.string().describe("Target video ID"),
+      publishAt: z
+        .string()
+        .nullable()
+        .describe("New publish time, ISO 8601 with timezone (2027-01-05T17:00:00Z), at least 2 minutes ahead; null to clear the schedule"),
+    },
+    async ({ videoId, publishAt }) => {
+      try {
+        assertVideoId("videoId", videoId);
+        let wanted: string | null = null;
+        if (publishAt !== null) {
+          const at = parseZonedDateTime(publishAt);
+          if (at === undefined) {
+            throw new Error(
+              `publishAt must be an ISO 8601 date-time with a timezone (2027-01-05T17:00:00Z or 2027-01-05T12:00:00-05:00), or null to clear, got: ${JSON.stringify(publishAt)}. Nothing was changed.`
+            );
+          }
+          const lead = at - now().getTime();
+          if (lead < SET_PUBLISH_TIME_MIN_LEAD_MS) {
+            throw new Error(
+              `publishAt ${publishAt} is ${lead < 0 ? "in the past" : "less than 2 minutes from now"}; a time that has passed publishes the video at once. Nothing was changed.`
+            );
+          }
+          wanted = new Date(at).toISOString();
+        }
+        assertScope(ctx.getScopes(), [SCOPE_YOUTUBE, SCOPE_FORCE_SSL, SCOPE_YOUTUBE_PARTNER], "Setting a publish time");
+
+        const video = await fetchVideo(videoId, ["snippet", "status"]);
+        await assertOwnedBy(video.snippet?.channelId, "Video", videoId);
+        const before = video.status?.publishAt ?? null;
+        const request = buildPublishTimeUpdate(video, wanted);
+        const warnings = omittedFieldResetWarnings(request);
+        // The update's response carries the stored status. A videos.list
+        // right after the write can still return the earlier state.
+        const res = await dataApi().videos.update(request);
+        const after = res.data.status;
+        const stored = after?.publishAt ?? null;
+        const matches = wanted === null ? stored === null : stored !== null && Date.parse(stored) === Date.parse(wanted);
+        return textResult({
+          videoId,
+          privacyStatus: after?.privacyStatus,
+          publishAtBefore: before,
+          publishAt: stored,
+          ...(matches
+            ? {}
+            : {
+                differs:
+                  wanted === null
+                    ? `YouTube's answer still shows publishAt ${stored} after the clear was sent. Its answers can lag a write made seconds earlier; check with youtube_video_get in about 15 s.`
+                    : `YouTube's answer shows publishAt ${stored}, not ${wanted} as requested. Its answers can lag a write made seconds earlier; check with youtube_video_get in about 15 s.`,
+              }),
+          ...(warnings.length ? { warnings } : {}),
+        });
+      } catch (e) {
+        return errorResult(e);
+      }
+    }
+  );
+
   server.tool(
     "youtube_video_set_thumbnail",
     "Upload a local JPEG or PNG as a video's custom thumbnail. " +
@@ -1092,12 +1166,20 @@ export function createServer(ctx: ServerContext): McpServer {
     }
   );
 
+  // Playlist items this server added, by playlist and video. YouTube's
+  // playlist listing can lag behind an insert by a few seconds, so a retry
+  // soon after an add may not see it there; this memory covers that window.
+  const RECENT_ADD_WINDOW_MS = 10 * 60_000;
+  const recentPlaylistAdds = new Map<string, { playlistItemId?: string; position?: number; at: number }>();
+  const playlistAddKey = (playlistId: string, videoId: string) => `${playlistId} ${videoId}`;
+
   server.registerTool(
     "youtube_playlist_add",
     {
       description:
         "Add a video to a playlist (playlistItems.insert). " +
         "Before inserting, it checks whether the video is already in the playlist and, if so, reports the existing item instead of adding a duplicate, so calling again after an unclear outcome is safe. " +
+        "YouTube's playlist listing can take a few seconds to show a new item, so this server also remembers the items it added in the last 10 minutes and reports one of those as already there even when the listing does not show it yet. " +
         "position (0-based) applies only to playlists sorted manually; the result reports the position YouTube stored and says if it differs. " +
         "Costs 50 quota units for the insert plus 1 for the check. " +
         BUDGET_NOTE +
@@ -1143,6 +1225,20 @@ export function createServer(ctx: ServerContext): McpServer {
         }
         if (listed.status !== 200) throw await apiError(listed, "Checking the playlist (nothing was inserted)");
         const existing = ((await readJson(listed))?.items ?? [])[0];
+        const key = playlistAddKey(playlistId, videoId);
+        const recent = recentPlaylistAdds.get(key);
+        if (recent && now().getTime() - recent.at >= RECENT_ADD_WINDOW_MS) recentPlaylistAdds.delete(key);
+        if (!existing && recent && now().getTime() - recent.at < RECENT_ADD_WINDOW_MS) {
+          return safeResult({
+            inserted: false,
+            alreadyInPlaylist: true,
+            playlistItemId: recent.playlistItemId,
+            videoId,
+            playlistId,
+            position: recent.position,
+            note: `This server added the video to this playlist ${Math.round((now().getTime() - recent.at) / 1000)} s ago, and YouTube's listing does not show it yet, so nothing was inserted. If the item was removed since, add it again after ${RECENT_ADD_WINDOW_MS / 60_000} minutes.`,
+          });
+        }
         if (existing) {
           return safeResult({
             inserted: false,
@@ -1176,9 +1272,11 @@ export function createServer(ctx: ServerContext): McpServer {
         try {
           body = await readJson(res);
         } catch (e) {
+          recentPlaylistAdds.set(playlistAddKey(playlistId, videoId), { at: now().getTime() });
           return safeResult(insertAcceptedUnread("playlist item", res.status, e, { videoId, playlistId }));
         }
         const storedPosition = body?.snippet?.position;
+        recentPlaylistAdds.set(playlistAddKey(playlistId, videoId), { playlistItemId: body?.id, position: storedPosition, at: now().getTime() });
         return safeResult({
           inserted: true,
           playlistItemId: body?.id,
