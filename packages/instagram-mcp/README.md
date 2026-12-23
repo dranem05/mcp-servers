@@ -465,13 +465,13 @@ attempt; a damaged one leaves it open.
   `REELS` item whose caption equals the one the container was created with
   (line endings unified and outer whitespace dropped), whose timestamp
   is at most 5 minutes before the container's creation, to allow for clock
-  differences, and which is not already recorded as another container's
-  Reel. Reels published after the container was created are preferred,
-  oldest first. The result's `live_check` then says:
+  differences. Reels published after the container was created are
+  preferred, oldest first. The result's `live_check` then says:
   - `found: true`, with `media_id`, `permalink` and `timestamp` (the
     best match; any others are in `other_matches`). The container is
     recorded as published (if it already was, without a media id, the
-    note says so; a marker is never changed).
+    note says so; a marker is never changed). The result's `meaning` then
+    says the Reel is live, whatever Meta's container status is.
   - `found: false`: not live yet. Meta's listing can lag behind a publish,
     so check again in a minute or two. If it stays not live, post it by
     creating a new Reel.
@@ -480,7 +480,8 @@ attempt; a damaged one leaves it open.
 
   The caption (empty when none) is stored in the container's record for
   this. A Reel with the same caption posted another way after the
-  container was created would also match.
+  container was created would also match, so two containers with the same
+  caption can both be credited with the same live Reel.
 - **One upload, one publish and one comment at a time** per server.
 
 ### Comments

@@ -1382,7 +1382,12 @@ export function createServer(ctx: ServerContext): McpServer {
           container_id,
           status_code: s.shown,
           ...(s.status !== undefined ? { status: s.status } : {}),
-          meaning: statusMeaning(s.code, rec),
+          // A Reel found live supersedes whatever Meta's container status
+          // would otherwise suggest (including "create a new Reel").
+          meaning:
+            liveCheck?.found === true
+              ? `Live as media ${liveCheck.media_id}${liveCheck.permalink ? ` (${liveCheck.permalink})` : ""}, found among the account's recent media. It cannot be published again; do not post it again.`
+              : statusMeaning(s.code, rec),
           // A Reel found live supersedes the "outcome unknown" text.
           ...(resolved && liveCheck?.found !== true ? { publish_outcome: resolved } : {}),
           ...(liveCheck ? { live_check: liveCheck } : {}),
@@ -1444,14 +1449,7 @@ export function createServer(ctx: ServerContext): McpServer {
       return { found: "not checked", note: `Recent media could not be read: ${messageOf(e)}. Call instagram_reel_status again.` };
     }
     const media = Array.isArray(body?.data) ? body.data : [];
-    // Reels already recorded as another container's are not this one's.
-    const others = new Set(
-      reels
-        .all()
-        .reels.filter((r) => r.container_id !== rec.container_id && r.publish.published?.media_id)
-        .map((r) => r.publish.published!.media_id!)
-    );
-    const matches = matchPublishedReel(media, rec.caption, rec.created_at, others);
+    const matches = matchPublishedReel(media, rec.caption, rec.created_at);
     if (matches.length === 0) {
       const more =
         typeof body?.paging?.next === "string" && media.length >= LIVE_CHECK_LIMIT

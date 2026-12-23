@@ -190,19 +190,18 @@ export function normalizeCaption(text: string): string {
 // The account's Reels, among `media`, that could be the container's: a
 // REELS item published no earlier than CLOCK_SLACK_MS before the container
 // was created, whose caption equals the container's (both normalized; an
-// empty caption matches only a Reel without one), and whose id is not in
-// `exclude` (Reels already known to be other containers'). Those published
+// empty caption matches only a Reel without one). Those published
 // after the container was created come first, oldest first; those inside
 // the slack before it follow. Meta's timestamps look like
 // 2026-12-15T17:01:24+0000.
-export function matchPublishedReel(media: MediaItem[], caption: string, createdAt: string, exclude: ReadonlySet<string> = new Set()): ReelMatch[] {
+export function matchPublishedReel(media: MediaItem[], caption: string, createdAt: string): ReelMatch[] {
   const created = Date.parse(createdAt);
   const from = created - CLOCK_SLACK_MS;
   if (Number.isNaN(from)) return [];
   const want = normalizeCaption(caption);
   const out: ReelMatch[] = [];
   for (const m of media) {
-    if (typeof m?.id !== "string" || exclude.has(m.id) || m.media_product_type !== "REELS" || typeof m.timestamp !== "string") continue;
+    if (typeof m?.id !== "string" || m.media_product_type !== "REELS" || typeof m.timestamp !== "string") continue;
     const at = parseMetaTime(m.timestamp);
     if (at === undefined || at < from) continue;
     const got = normalizeCaption(typeof m.caption === "string" ? m.caption : "");
