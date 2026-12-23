@@ -35,7 +35,7 @@ aborted. Tool errors come back flagged `isError`.
 | `instagram_publish_story` | **Posts publicly.** Publishes one JPEG as a Story. Params: `image_url`, `dry_run` (optional, default false). No caption or alt text; passing either is refused. See [Publishing](#publishing). |
 | `instagram_reel_create` | Starts a Reel; does not publish. Creates a Reel container from a local file (`video_path`, uploaded by this server) or a public `video_url`. Params: one of `video_path` / `video_url`, `caption`, `cover_url`, `thumb_offset` (ms), `share_to_feed`, `dry_run`. Returns the container id, whether the upload finished, and its status. See [Reels](#reels). |
 | `instagram_reel_upload` | Continues a local-file upload that did not finish. Params: `container_id`, `video_path` (the same, unchanged file), `offset` (optional, default 0), `dry_run`. |
-| `instagram_reel_status` | Reads a Reel container's `status_code` and says what to do next, plus this server's record of it; for a publish whose outcome was unknown, records it as published when Meta reports `PUBLISHED`, and looks for the Reel among recent media by its caption (see [Reels](#reels)). Sends nothing that changes anything at Meta. Params: `container_id`; omit it to list the containers this server created for the account in the last 7 days. |
+| `instagram_reel_status` | Reads a Reel container's `status_code` and says what to do next, plus this server's record of it; for a container with a caption, also lists every live Reel with that caption from recent media, and says not to post it again when one is (see [Reels](#reels)). Reads only: changes nothing at Meta or in this server's records. Params: `container_id`; omit it to list the containers this server created for the account in the last 7 days. |
 | `instagram_publish_reel` | **Posts publicly.** Publishes a Reel container that Meta reports `FINISHED`, once. Params: `container_id`, `dry_run`. |
 | `instagram_post_comment` | **Posts publicly.** One comment on the account's own post or Reel (for example a first comment). Params: `media_id`, `message`, `dry_run`. |
 
@@ -453,35 +453,42 @@ attempt; a damaged one leaves it open.
   Nothing else closes an attempt. Anything else (another code or subcode, including transient ones such
   as 1, 2 or -1, a 5xx, a reply without Meta's error object, a timeout or
   a network error) leaves the outcome unknown and the container blocked.
-- **An unknown outcome is never reopened.** `instagram_reel_status` with
-  the `container_id` records the container as published if Meta reports
-  `PUBLISHED`. A `FINISHED` status, however long after the request, does
-  not show that the request failed, so the container stays blocked for
-  good. This server never republishes that container.
-- **Finding a Reel whose publish result was lost.** For such a container
-  (and a `PUBLISHED` one with no known media id), `instagram_reel_status`
-  also sends one `GET /{ig-user-id}/media` with `since` set 5 minutes
-  before the container was created and `limit=50`, and looks for a
-  `REELS` item whose caption equals the one the container was created with
-  (line endings unified and outer whitespace dropped), whose timestamp
-  is at most 5 minutes before the container's creation, to allow for clock
-  differences. Reels published after the container was created are
-  preferred, oldest first. The result's `live_check` then says:
-  - `found: true`, with `media_id`, `permalink` and `timestamp` (the
-    best match; any others are in `other_matches`). The container is
-    recorded as published (if it already was, without a media id, the
-    note says so; a marker is never changed). The result's `meaning` then
-    says the Reel is live, whatever Meta's container status is.
-  - `found: false`: not live yet. Meta's listing can lag behind a publish,
-    so check again in a minute or two. If it stays not live, post it by
-    creating a new Reel.
-  - `found: "not checked"`: recent media could not be read in this call,
-    or the container's record holds no caption to match.
+- **An unknown outcome is never reopened.** No status read settles it,
+  however long after the request: not `FINISHED`, and not `PUBLISHED`
+  either, which is reported on each call (Meta's status is read every
+  time) but never written to the record. The container stays blocked for
+  good. This server never republishes it.
+- **`instagram_reel_status` reads only.** It writes none of this server's
+  records (a container's files are only removed once they expire), so
+  calling it again never changes what it can say.
+- **Reels with the caption.** For a container created with a caption,
+  every `instagram_reel_status` call also sends one `GET /{ig-user-id}/media`
+  with `limit=50` and `since` set 5 minutes before the earliest container
+  this server recorded on the account with the same caption, so a retry
+  container shows the first container's Reel. It lists, in `live_check`,
+  every `REELS` item whose caption equals that caption (line endings
+  unified and outer whitespace dropped), published no earlier than 5
+  minutes before that container was created (for clock differences);
+  those published after it come first, oldest first. The status read and
+  the media read run independently, so one failing does not hide the
+  other.
+- **One set of words for the same facts.** `meaning` comes from Meta's
+  status, the container's publish state and that list, in this order:
+  1. A Reel with the caption is live: `A Reel with this caption is live:
+     <permalink>; do not post it again`, whatever the container's status
+     and whichever container posted it.
+  2. This server's publish request got a media id back: published.
+  3. A publish request's outcome is unknown: `PUBLISHED` from Meta means
+     live; otherwise it says what was and was not seen, and: if Meta's
+     status is not `PUBLISHED` and no Reel with this caption shows after
+     about 10 minutes, check the account in the Instagram app before
+     creating a new Reel. Meta's listing can lag behind a publish, so "not
+     seen yet" is never advice to post again.
+  4. Otherwise, what the status means (processing, ready, failed,
+     expired).
 
-  The caption (empty when none) is stored in the container's record for
-  this. A Reel with the same caption posted another way after the
-  container was created would also match, so two containers with the same
-  caption can both be credited with the same live Reel.
+  The caption (empty when none) is stored in each container's record. A
+  record without one, or with an empty caption, is not searched.
 - **One upload, one publish and one comment at a time** per server.
 
 ### Comments

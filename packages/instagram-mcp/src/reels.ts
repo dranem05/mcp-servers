@@ -218,6 +218,55 @@ export function matchPublishedReel(media: MediaItem[], caption: string, createdA
   });
 }
 
+// What to do after a publish whose result was lost. Never invites a repost
+// on "not seen yet" alone: Meta's listing can lag behind a publish.
+export const UNKNOWN_NEXT =
+  "Call instagram_reel_status with this container_id: it shows Meta's status and any Reel with this caption in the account's recent media, which can lag behind a publish. " +
+  "If Meta's status is not PUBLISHED and no Reel with this caption shows after about 10 minutes, check the account in the Instagram app before creating a new Reel. Never republish this container.";
+
+// The recent-media search for a container's caption: the Reels found, or
+// why the search did not run.
+export type LiveCheck = { checked: true; matches: ReelMatch[]; more: boolean } | { checked: false; reason: string };
+
+// Meta's container status as read in this call, or why it could not be.
+export type StatusRead = { read: true; code?: string } | { read: false; reason: string };
+
+// The advice a status call gives, from what this call read and the
+// container's publish state only, so the same facts give the same words on
+// every call. `lifecycle` is the meaning of the status for a container
+// with no publish attempt (processing, ready, failed, expired).
+//   1. A Reel with the caption is live: say so, whatever else is true.
+//   2. This server's publish request got a media id back.
+//   3. A publish request's outcome is unknown: Meta's PUBLISHED settles it;
+//      otherwise say what was and was not seen, and never invite a repost.
+//   4. Otherwise the status's own meaning.
+export function reelAdvice(p: PublishState, status: StatusRead, live: LiveCheck | undefined, lifecycle: string): string {
+  if (live?.checked && live.matches.length > 0) {
+    const [first, ...rest] = live.matches;
+    const link = (m: ReelMatch) => m.permalink ?? `media ${m.media_id}`;
+    return (
+      `A Reel with this caption is live: ${link(first)} (published ${first.timestamp})` +
+      (rest.length ? `, and ${rest.length} more with the same caption: ${rest.map(link).join(", ")}` : "") +
+      ". Do not post it again."
+    );
+  }
+  if (p.published) {
+    return `Published${p.published.media_id ? ` as media ${p.published.media_id}` : ""}. It cannot be published again.`;
+  }
+  if (publishBlocked(p)) {
+    if (status.read && status.code === "PUBLISHED") return "Meta reports this container PUBLISHED, so the Reel is live. Do not post it again.";
+    const seen = !status.read ? `Meta's status could not be read (${status.reason}). ` : `Meta reports status ${status.code ?? "none"}, which does not show whether it went out. `;
+    const listed = !live
+      ? ""
+      : live.checked
+        ? `No Reel with this caption shows in the account's recent media yet${live.more ? " (only the newest posts were checked)" : ""}. `
+        : `Recent media could not be checked (${live.reason}). `;
+    return `A publish request was sent at ${p.attempt!.sent_at} and its outcome is unknown. ${seen}${listed}${UNKNOWN_NEXT}`;
+  }
+  if (!status.read) return `Meta's status could not be read (${status.reason}). Call instagram_reel_status again.`;
+  return lifecycle;
+}
+
 // Meta's ISO 8601 time with a +0000-style offset, in ms; undefined when it
 // is not one.
 export function parseMetaTime(text: string): number | undefined {
