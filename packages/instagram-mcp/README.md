@@ -485,12 +485,20 @@ attempt; a damaged one leaves it open.
      creating a new Reel. Meta's listing can lag behind a publish, so "not
      seen yet" is never advice to post again.
   4. Otherwise, what the status means (processing, ready, failed,
-     expired), followed, when another container on the account with the
-     same caption has a publish whose outcome is unknown, by a warning
-     that its Reel may only be lagging and that publishing this one or
-     creating a new Reel could post the same Reel twice: check the account
-     before publishing this one or creating a new Reel. The status tool
-     only warns; it does not stop the publish.
+     expired), followed by what this server's other records on the
+     account with the same caption say:
+     - one was published, from its own publish reply: this caption is
+       already posted (even if recent media does not show it yet), so do
+       not create a new Reel with it, nor publish this one when it is
+       ready;
+     - one has a publish whose outcome is unknown, or a record cannot be
+       read (and so could be one): its Reel may only be lagging, and
+       creating a new Reel (or publishing this one, when it is ready)
+       could post the same Reel twice: check the account first.
+
+     "Publishing this one" is named only when Meta reports this container
+     `FINISHED`. These are warnings only: the status tool does not stop a
+     publish.
 
   The caption (empty when none) is stored in each container's record. A
   record without one, or with an empty caption, is not searched.

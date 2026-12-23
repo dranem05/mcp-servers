@@ -239,17 +239,21 @@ export type StatusRead = { read: true; code?: string } | { read: false; reason: 
 //   2. This server's publish request got a media id back.
 //   3. A publish request's outcome is unknown: Meta's PUBLISHED settles it;
 //      otherwise say what was and was not seen, and never invite a repost.
-//   4. Another container with the same caption has a publish whose outcome
-//      is unknown (`earlier`): its Reel may only be lagging, so say so
-//      before this one is published.
-//   5. Otherwise the status's own meaning.
-export function reelAdvice(
-  p: PublishState,
-  status: StatusRead,
-  live: LiveCheck | undefined,
-  lifecycle: string,
-  earlier: ReadonlyArray<{ container_id: string; sent_at: string }> = []
-): string {
+//   4. Otherwise the status's own meaning, followed by what other records
+//      with the same caption say (`siblings`): one published from its own
+//      publish reply means this caption is already posted; one whose
+//      publish outcome is unknown, or a record that cannot be read, means
+//      its Reel may only be lagging. "Publishing this one" is named only
+//      when this container is ready to publish (FINISHED).
+export interface Siblings {
+  published: ReadonlyArray<{ container_id: string; media_id?: string }>;
+  unknown: ReadonlyArray<{ container_id: string; sent_at: string }>;
+  unreadable: ReadonlyArray<string>;
+}
+
+export const NO_SIBLINGS: Siblings = { published: [], unknown: [], unreadable: [] };
+
+export function reelAdvice(p: PublishState, status: StatusRead, live: LiveCheck | undefined, lifecycle: string, siblings: Siblings = NO_SIBLINGS): string {
   if (live?.checked && live.matches.length > 0) {
     const [first, ...rest] = live.matches;
     const link = (m: ReelMatch) => m.permalink ?? `media ${m.media_id}`;
@@ -273,11 +277,28 @@ export function reelAdvice(
     return `A publish request was sent at ${p.attempt!.sent_at} and its outcome is unknown. ${seen}${listed}${UNKNOWN_NEXT}`;
   }
   const meaning = status.read ? lifecycle : `Meta's status could not be read (${status.reason}). Call instagram_reel_status again.`;
-  if (earlier.length > 0) {
-    const e = earlier[0];
+  const ready = status.read && status.code === "FINISHED";
+  const acts = ready ? "publishing this one or creating a new Reel" : "creating a new Reel";
+  if (siblings.published.length > 0) {
+    const e = siblings.published[0];
     return (
-      `${meaning} But container ${e.container_id}, with the same caption, had a publish request sent at ${e.sent_at} whose outcome is unknown, and its Reel may not show in recent media yet. ` +
-      "Publishing this one or creating a new Reel could post the same Reel twice: if no Reel with this caption shows after about 10 minutes, check the account in the Instagram app before publishing this one or creating a new Reel."
+      `${meaning} But container ${e.container_id}, with the same caption, was published${e.media_id ? ` as media ${e.media_id}` : ""}, even if it does not show in recent media yet. ` +
+      `Do not ${ready ? "publish this one or create a new Reel" : "create a new Reel"} with this caption.`
+    );
+  }
+  const why: string[] = [];
+  if (siblings.unknown.length > 0) {
+    const e = siblings.unknown[0];
+    why.push(`container ${e.container_id}, with the same caption, had a publish request sent at ${e.sent_at} whose outcome is unknown, and its Reel may not show in recent media yet`);
+  }
+  if (siblings.unreadable.length > 0) {
+    why.push(`the Reel record ${siblings.unreadable.join(", ")} could not be read, so a container with the same caption whose publish outcome is unknown cannot be ruled out`);
+  }
+  if (why.length > 0) {
+    const act = acts.charAt(0).toUpperCase() + acts.slice(1);
+    return (
+      `${meaning} But ${why.join("; and ")}. ` +
+      `${act} could post the same Reel twice: if no Reel with this caption shows after about 10 minutes, check the account in the Instagram app before ${acts}.`
     );
   }
   return meaning;

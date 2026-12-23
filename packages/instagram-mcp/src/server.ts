@@ -62,7 +62,9 @@ import {
   LiveCheck,
   matchPublishedReel,
   normalizeCaption,
+  NO_SIBLINGS,
   reelAdvice,
+  Siblings,
   StatusRead,
   UNKNOWN_NEXT,
   neededMbitPerS,
@@ -1387,7 +1389,7 @@ export function createServer(ctx: ServerContext): McpServer {
           status_code: s ? s.shown : "not read",
           ...(s?.status !== undefined ? { status: s.status } : {}),
           meaning: rec
-            ? reelAdvice(rec.publish, status, live, statusMeaning(s?.code, rec), own ? earlierUnknown(rec) : [])
+            ? reelAdvice(rec.publish, status, live, statusMeaning(s?.code, rec), own ? siblingsOf(rec) : NO_SIBLINGS)
             : statusMeaning(s?.code, rec),
           ...(live ? { live_check: live } : {}),
         };
@@ -1404,22 +1406,33 @@ export function createServer(ctx: ServerContext): McpServer {
     }
   );
 
-  // Other containers on the same account and with the same caption whose
-  // publish outcome is unknown, oldest attempt first.
-  function earlierUnknown(rec: ReelView): Array<{ container_id: string; sent_at: string }> {
-    if (rec.caption === undefined || normalizeCaption(rec.caption) === "") return [];
+  // What this server's other records with the container's caption, on the
+  // same account, say: published from their own publish reply, or a publish
+  // whose outcome is unknown (oldest first). A record that cannot be read
+  // could be either, so it is listed as unreadable rather than left out.
+  // Reads the records only.
+  function siblingsOf(rec: ReelView): Siblings {
+    if (rec.caption === undefined || normalizeCaption(rec.caption) === "") return NO_SIBLINGS;
     const caption = normalizeCaption(rec.caption);
-    let all: ReelView[];
+    let all: { reels: ReelView[]; unreadable: string[] };
     try {
-      all = reels.all().reels;
-    } catch {
-      return [];
+      all = reels.all();
+    } catch (e) {
+      return { published: [], unknown: [], unreadable: [`directory ${reels.dir} (${messageOf(e)})`] };
     }
-    return all
-      .filter((r) => r.container_id !== rec.container_id && r.account_id === rec.account_id && r.caption !== undefined && normalizeCaption(r.caption) === caption)
-      .filter((r) => publishBlocked(r.publish) && !r.publish.published && r.publish.attempt)
-      .map((r) => ({ container_id: r.container_id, sent_at: r.publish.attempt!.sent_at }))
-      .sort((a, b) => a.sent_at.localeCompare(b.sent_at));
+    const same = all.reels.filter(
+      (r) => r.container_id !== rec.container_id && r.account_id === rec.account_id && r.caption !== undefined && normalizeCaption(r.caption) === caption
+    );
+    return {
+      published: same
+        .filter((r) => r.publish.published)
+        .map((r) => ({ container_id: r.container_id, ...(r.publish.published!.media_id ? { media_id: r.publish.published!.media_id } : {}) })),
+      unknown: same
+        .filter((r) => !r.publish.published && publishBlocked(r.publish) && r.publish.attempt)
+        .map((r) => ({ container_id: r.container_id, sent_at: r.publish.attempt!.sent_at }))
+        .sort((a, b) => a.sent_at.localeCompare(b.sent_at)),
+      unreadable: all.unreadable.filter((name) => name !== `${rec.container_id}.json`),
+    };
   }
 
   // Reads the account's recent media and lists the Reels with the

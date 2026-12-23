@@ -820,9 +820,50 @@ test("a retry container is not called ready while an earlier container with the 
   store(h.dir).add({ container_id: B, account_id: FAKE_USER_ID, created_at: new Date(NOW.getTime() + 2 * 60_000).toISOString(), source: "url", caption: LIVE.caption });
   const r = await h.call("instagram_reel_status", { container_id: B });
   assert.match(r.json.meaning, new RegExp(`^Ready to publish with instagram_publish_reel\\. But container ${CONTAINER_ID}, with the same caption, had a publish request sent at .* whose outcome is unknown.*could post the same Reel twice.*before publishing this one or creating a new Reel\\.$`));
-  // On a container that cannot be published, the warning still covers a new Reel.
-  const r2 = reelAdvice({}, { read: true, code: "EXPIRED" }, { checked: true, matches: [], more: false }, "It can no longer be published. Create a new Reel.", [{ container_id: "1", sent_at: "t" }]);
-  assert.match(r2, /check the account in the Instagram app before publishing this one or creating a new Reel\.$/);
+  await h.close();
+});
+
+test("on a container that cannot be published, the same-caption warning names only creating a new Reel", async () => {
+  const B = "17900000000000777";
+  const { h, state } = await liveHarness({ body: { data: [] } });
+  await h.call("instagram_reel_create", { video_url: VIDEO_URL, caption: LIVE.caption });
+  await h.call("instagram_publish_reel", { container_id: CONTAINER_ID });
+  store(h.dir).add({ container_id: B, account_id: FAKE_USER_ID, created_at: new Date(NOW.getTime() + 2 * 60_000).toISOString(), source: "url", caption: LIVE.caption });
+  for (const status of ["EXPIRED", "ERROR", "PUBLISHED", "IN_PROGRESS"]) {
+    state.status = status;
+    const r = await h.call("instagram_reel_status", { container_id: B });
+    assert.match(r.json.meaning, /Creating a new Reel could post the same Reel twice: .* before creating a new Reel\.$/, status);
+    assert.doesNotMatch(r.json.meaning, /publishing this one|[Pp]ublishing this one or/, status);
+  }
+  await h.close();
+});
+
+test("a retry container whose same-caption predecessor was published from its own reply is told so, not just ready", async () => {
+  const B = "17900000000000777";
+  const { h, state } = await liveHarness({ body: { data: [] } }, { body: { id: "18000000000000555" } });
+  await h.call("instagram_reel_create", { video_url: VIDEO_URL, caption: LIVE.caption });
+  const p = await h.call("instagram_publish_reel", { container_id: CONTAINER_ID });
+  assert.equal(p.isError, false, p.text);
+  store(h.dir).add({ container_id: B, account_id: FAKE_USER_ID, created_at: new Date(NOW.getTime() + 2 * 60_000).toISOString(), source: "url", caption: LIVE.caption });
+  for (const [status, tail] of [["FINISHED", /Do not publish this one or create a new Reel with this caption\.$/], ["EXPIRED", /Do not create a new Reel with this caption\.$/]] as const) {
+    state.status = status;
+    const r = await h.call("instagram_reel_status", { container_id: B });
+    assert.match(r.json.meaning, new RegExp(`But container ${CONTAINER_ID}, with the same caption, was published as media 18000000000000555, even if it does not show in recent media yet\\.`), status);
+    assert.match(r.json.meaning, tail, status);
+    assert.notEqual(r.json.meaning, "Ready to publish with instagram_publish_reel.");
+  }
+  await h.close();
+});
+
+test("an unreadable Reel record counts as a possible same-caption publish with an unknown outcome, never silence", async () => {
+  const B = "17900000000000777";
+  const { h } = await liveHarness({ body: { data: [] } });
+  await h.call("instagram_reel_create", { video_url: VIDEO_URL, caption: LIVE.caption });
+  const dir = reelRecordDir(h.dir, "test");
+  writeFileSync(join(dir, "17900000000000888.json"), "{damaged", { mode: 0o600 });
+  store(h.dir).add({ container_id: B, account_id: FAKE_USER_ID, created_at: new Date(NOW.getTime() + 2 * 60_000).toISOString(), source: "url", caption: LIVE.caption });
+  const r = await h.call("instagram_reel_status", { container_id: B });
+  assert.match(r.json.meaning, /^Ready to publish with instagram_publish_reel\. But the Reel record 17900000000000888\.json could not be read, so a container with the same caption whose publish outcome is unknown cannot be ruled out\. Publishing this one or creating a new Reel could post the same Reel twice/);
   await h.close();
 });
 
