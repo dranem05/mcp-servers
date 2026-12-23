@@ -634,7 +634,7 @@ test("a media_publish response not on the allowlist never re-enables publishing:
     assert.equal(r2.calls.length, 0);
     // A FINISHED status cannot confirm that nothing was published.
     const st = await h.call("instagram_reel_status", { container_id: CONTAINER_ID });
-    assert.match(st.json.meaning, /outcome is unknown\. Meta reports status FINISHED.*Never republish this container/);
+    assert.match(st.json.meaning, /^A Reel with this caption may already be out: a publish request for this container was sent at .* and its outcome is unknown\. Meta reports status FINISHED for this container.*Never republish this container\.$/);
     const r3 = await h.call("instagram_publish_reel", { container_id: CONTAINER_ID });
     assert.equal(publishes(r3.calls).length, 0, label);
     assert.equal(outcome(h.dir), "unknown");
@@ -675,7 +675,7 @@ test("instagram_reel_status writes nothing: PUBLISHED is reported, not recorded;
     for (const minutes of [1, 5, 60, 23 * 60]) {
       wall.now = new Date(NOW.getTime() + minutes * 60_000);
       const st = await h.call("instagram_reel_status", { container_id: CONTAINER_ID });
-      assert.match(st.json.meaning, /outcome is unknown.*after about 10 minutes, check the account in the Instagram app before creating a new Reel/, `${minutes} min`);
+      assert.match(st.json.meaning, /outcome is unknown.*Do not create a new Reel with this caption yet: call instagram_reel_status again, and if Meta's status is not PUBLISHED and no Reel with this caption shows after about 10 minutes, check the account in the Instagram app before posting it\. Never republish this container\.$/, `${minutes} min`);
       assert.equal(st.json.recorded.publish.outcome, "unknown");
       const p = await h.call("instagram_publish_reel", { container_id: CONTAINER_ID });
       assert.equal(p.isError, true, `${minutes} min`);
@@ -757,9 +757,9 @@ test("after a lost publish result, every status call reports the live Reel the s
 
 test("when no Reel with the caption shows yet, or recent media cannot be read, the advice never invites a repost and nothing is published", async () => {
   for (const [recent, checked, text] of [
-    [{ body: { data: [{ ...LIVE, caption: "another caption" }] } }, true, /No Reel with this caption shows in the account's recent media yet\. /],
+    [{ body: { data: [{ ...LIVE, caption: "another caption" }] } }, true, /no Reel with this caption shows in the account's recent media yet\. /],
     [{ body: { data: Array.from({ length: 50 }, (_, i) => ({ id: `1800000000000${1000 + i}`, caption: "x", timestamp: "2026-06-25T15:00:40+0000", media_product_type: "REELS" })), paging: { next: "https://graph.facebook.com/v27.0/x/media?after=1" } } }, true, /only the newest posts were checked/],
-    [{ status: 500, body: { error: { message: "Service unavailable", code: 2 } } }, false, /Recent media could not be checked \(recent media could not be read/],
+    [{ status: 500, body: { error: { message: "Service unavailable", code: 2 } } }, false, /recent media could not be checked \(recent media could not be read/],
   ] as const) {
     let sent = 0;
     const { h } = await liveHarness(recent, () => { sent++; throw timeoutError(); });
@@ -769,7 +769,7 @@ test("when no Reel with the caption shows yet, or recent media cannot be read, t
     assert.equal(st.isError, false, st.text);
     assert.equal(st.json.live_check.checked, checked);
     assert.match(st.json.meaning, text);
-    assert.match(st.json.meaning, /If Meta's status is not PUBLISHED and no Reel with this caption shows after about 10 minutes, check the account in the Instagram app before creating a new Reel\. Never republish this container\.$/);
+    assert.match(st.json.meaning, /Do not create a new Reel with this caption yet: call instagram_reel_status again, and if Meta's status is not PUBLISHED and no Reel with this caption shows after about 10 minutes, check the account in the Instagram app before posting it\. Never republish this container\.$/);
     const p = await h.call("instagram_publish_reel", { container_id: CONTAINER_ID });
     assert.equal(publishes(p.calls).length, 0);
     assert.equal(sent, 1);
@@ -819,7 +819,8 @@ test("a retry container is not called ready while an earlier container with the 
   await h.call("instagram_publish_reel", { container_id: CONTAINER_ID });
   store(h.dir).add({ container_id: B, account_id: FAKE_USER_ID, created_at: new Date(NOW.getTime() + 2 * 60_000).toISOString(), source: "url", caption: LIVE.caption });
   const r = await h.call("instagram_reel_status", { container_id: B });
-  assert.match(r.json.meaning, new RegExp(`^Ready to publish with instagram_publish_reel\\. But container ${CONTAINER_ID}, with the same caption, had a publish request sent at .* whose outcome is unknown.*could post the same Reel twice.*before publishing this one or creating a new Reel\\.$`));
+  assert.match(r.json.meaning, new RegExp(`^A Reel with this caption may already be out: a publish request for container ${CONTAINER_ID}, with the same caption, was sent at .* and its outcome is unknown\\. .*Do not publish this container or create a new Reel with this caption yet: .* before posting it\\.$`));
+  assert.doesNotMatch(r.json.meaning, /Ready to publish/);
   await h.close();
 });
 
@@ -832,8 +833,9 @@ test("on a container that cannot be published, the same-caption warning names on
   for (const status of ["EXPIRED", "ERROR", "PUBLISHED", "IN_PROGRESS"]) {
     state.status = status;
     const r = await h.call("instagram_reel_status", { container_id: B });
-    assert.match(r.json.meaning, /Creating a new Reel could post the same Reel twice: .* before creating a new Reel\.$/, status);
-    assert.doesNotMatch(r.json.meaning, /publishing this one|[Pp]ublishing this one or/, status);
+    assert.match(r.json.meaning, /^A Reel with this caption may already be out: .*Do not create a new Reel with this caption yet: .* before posting it\.$/, status);
+    // One verdict: neither the status's own "create a new Reel" nor "publish this container".
+    assert.doesNotMatch(r.json.meaning, /[Cc]reate a new Reel\.|publish this container|can no longer be published|cannot be published/, status);
   }
   await h.close();
 });
@@ -845,14 +847,40 @@ test("a retry container whose same-caption predecessor was published from its ow
   const p = await h.call("instagram_publish_reel", { container_id: CONTAINER_ID });
   assert.equal(p.isError, false, p.text);
   store(h.dir).add({ container_id: B, account_id: FAKE_USER_ID, created_at: new Date(NOW.getTime() + 2 * 60_000).toISOString(), source: "url", caption: LIVE.caption });
-  for (const [status, tail] of [["FINISHED", /Do not publish this one or create a new Reel with this caption\.$/], ["EXPIRED", /Do not create a new Reel with this caption\.$/]] as const) {
+  for (const [status, tail] of [["FINISHED", /Do not publish this container or create a new Reel with this caption\.$/], ["EXPIRED", /Do not create a new Reel with this caption\.$/], ["ERROR", /Do not create a new Reel with this caption\.$/]] as const) {
     state.status = status;
     const r = await h.call("instagram_reel_status", { container_id: B });
-    assert.match(r.json.meaning, new RegExp(`But container ${CONTAINER_ID}, with the same caption, was published as media 18000000000000555, even if it does not show in recent media yet\\.`), status);
+    assert.match(r.json.meaning, new RegExp(`^A Reel with this caption was already published by container ${CONTAINER_ID} as media 18000000000000555, even if it does not show in recent media yet\\.`), status);
+    // The status's own "create a new Reel" is left out, so nothing contradicts the verdict.
+    assert.doesNotMatch(r.json.meaning, /[Cc]reate a new Reel\.|It cannot be published; create/, status);
     assert.match(r.json.meaning, tail, status);
     assert.notEqual(r.json.meaning, "Ready to publish with instagram_publish_reel.");
   }
   await h.close();
+});
+
+test("a container whose own publish outcome is unknown still reports a same-caption container that was published, and a damaged record", async () => {
+  const B = "17900000000000777";
+  let n = 0;
+  const { h, state } = await liveHarness({ body: { data: [] } }, () => (n++ === 0 ? { body: { id: "18000000000000555" } } : (() => { throw timeoutError(); })()));
+  await h.call("instagram_reel_create", { video_url: VIDEO_URL, caption: LIVE.caption });
+  assert.equal((await h.call("instagram_publish_reel", { container_id: CONTAINER_ID })).isError, false);
+  store(h.dir).add({ container_id: B, account_id: FAKE_USER_ID, created_at: new Date(NOW.getTime() + 2 * 60_000).toISOString(), source: "url", caption: LIVE.caption });
+  const pb = await h.call("instagram_publish_reel", { container_id: B });
+  assert.match(pb.json.error, /Publish outcome unknown/);
+  state.status = "FINISHED";
+  const r = await h.call("instagram_reel_status", { container_id: B });
+  assert.match(r.json.meaning, new RegExp(`^A Reel with this caption was already published by container ${CONTAINER_ID} as media 18000000000000555.*Do not create a new Reel with this caption\\. Never republish this container\\.$`));
+  assert.doesNotMatch(r.json.meaning, /before posting it|outcome is unknown/);
+  await h.close();
+
+  const d = await liveHarness({ body: { data: [] } });
+  await d.h.call("instagram_reel_create", { video_url: VIDEO_URL, caption: LIVE.caption });
+  await d.h.call("instagram_publish_reel", { container_id: CONTAINER_ID });
+  writeFileSync(join(reelRecordDir(d.h.dir, "test"), "17900000000000888.json"), "{damaged", { mode: 0o600 });
+  const r2 = await d.h.call("instagram_reel_status", { container_id: CONTAINER_ID });
+  assert.match(r2.json.meaning, /^A Reel with this caption may already be out: a publish request for this container was sent at .* and its outcome is unknown; the Reel record 17900000000000888\.json could not be read/);
+  await d.h.close();
 });
 
 test("an unreadable Reel record counts as a possible same-caption publish with an unknown outcome, never silence", async () => {
@@ -863,7 +891,7 @@ test("an unreadable Reel record counts as a possible same-caption publish with a
   writeFileSync(join(dir, "17900000000000888.json"), "{damaged", { mode: 0o600 });
   store(h.dir).add({ container_id: B, account_id: FAKE_USER_ID, created_at: new Date(NOW.getTime() + 2 * 60_000).toISOString(), source: "url", caption: LIVE.caption });
   const r = await h.call("instagram_reel_status", { container_id: B });
-  assert.match(r.json.meaning, /^Ready to publish with instagram_publish_reel\. But the Reel record 17900000000000888\.json could not be read, so a container with the same caption whose publish outcome is unknown cannot be ruled out\. Publishing this one or creating a new Reel could post the same Reel twice/);
+  assert.match(r.json.meaning, /^A Reel with this caption may already be out: the Reel record 17900000000000888\.json could not be read, so a container with this caption whose outcome is unknown cannot be ruled out\. .*Do not publish this container or create a new Reel with this caption yet/);
   await h.close();
 });
 
@@ -939,7 +967,7 @@ test("reelAdvice: the same facts give the same words; a live Reel outranks every
       assert.equal(reelAdvice(p, status, live, "L"), "A Reel with this caption is live: https://x/1 (published t). Do not post it again.");
     }
   }
-  assert.equal(reelAdvice({ published: { at: "t", media_id: "9" } }, { read: true, code: "FINISHED" }, none, "L"), "Published as media 9. It cannot be published again.");
+  assert.equal(reelAdvice({ published: { at: "t", media_id: "9" } }, { read: true, code: "FINISHED" }, none, "L"), "Published as media 9. It cannot be published again. Do not post this caption again.");
   assert.equal(reelAdvice({}, { read: true, code: "FINISHED" }, none, "L"), "L");
   assert.match(reelAdvice(unknown, { read: true, code: "PUBLISHED" }, none, "L"), /PUBLISHED, so the Reel is live/);
   assert.equal(reelAdvice(unknown, { read: true, code: "FINISHED" }, none, "L"), reelAdvice(unknown, { read: true, code: "FINISHED" }, none, "L"));

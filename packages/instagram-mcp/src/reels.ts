@@ -231,20 +231,10 @@ export type LiveCheck = { checked: true; matches: ReelMatch[]; more: boolean } |
 // Meta's container status as read in this call, or why it could not be.
 export type StatusRead = { read: true; code?: string } | { read: false; reason: string };
 
-// The advice a status call gives, from what this call read and the
-// container's publish state only, so the same facts give the same words on
-// every call. `lifecycle` is the meaning of the status for a container
-// with no publish attempt (processing, ready, failed, expired).
-//   1. A Reel with the caption is live: say so, whatever else is true.
-//   2. This server's publish request got a media id back.
-//   3. A publish request's outcome is unknown: Meta's PUBLISHED settles it;
-//      otherwise say what was and was not seen, and never invite a repost.
-//   4. Otherwise the status's own meaning, followed by what other records
-//      with the same caption say (`siblings`): one published from its own
-//      publish reply means this caption is already posted; one whose
-//      publish outcome is unknown, or a record that cannot be read, means
-//      its Reel may only be lagging. "Publishing this one" is named only
-//      when this container is ready to publish (FINISHED).
+// What this server's other records with the same caption, on the same
+// account, say: published from their own publish reply, a publish whose
+// outcome is unknown, or record files that cannot be read (which could be
+// either).
 export interface Siblings {
   published: ReadonlyArray<{ container_id: string; media_id?: string }>;
   unknown: ReadonlyArray<{ container_id: string; sent_at: string }>;
@@ -253,6 +243,24 @@ export interface Siblings {
 
 export const NO_SIBLINGS: Siblings = { published: [], unknown: [], unreadable: [] };
 
+// The advice a status call gives, from what this call read, the
+// container's publish state and the other records with its caption only,
+// so the same facts give the same words on every call. When anything
+// suggests that a Reel with this caption may already be out, the advice is
+// one verdict about the caption, and the status's own advice (such as
+// "create a new Reel") is left out. In order:
+//   1. A Reel with the caption is live in recent media.
+//   2. This container was published, from its own publish reply.
+//   3. This container's publish outcome is unknown and Meta reports it
+//      PUBLISHED.
+//   4. Another container with the caption was published, from its own
+//      publish reply.
+//   5. A Reel with the caption may be out: this container's or another's
+//      publish outcome is unknown, or a record cannot be read.
+//   6. Otherwise, `lifecycle`: what the status means (processing, ready,
+//      failed, expired).
+// "Publish this container" is named only when Meta reports it FINISHED and
+// no publish request was sent for it.
 export function reelAdvice(p: PublishState, status: StatusRead, live: LiveCheck | undefined, lifecycle: string, siblings: Siblings = NO_SIBLINGS): string {
   if (live?.checked && live.matches.length > 0) {
     const [first, ...rest] = live.matches;
@@ -264,44 +272,47 @@ export function reelAdvice(p: PublishState, status: StatusRead, live: LiveCheck 
     );
   }
   if (p.published) {
-    return `Published${p.published.media_id ? ` as media ${p.published.media_id}` : ""}. It cannot be published again.`;
+    return `Published${p.published.media_id ? ` as media ${p.published.media_id}` : ""}. It cannot be published again. Do not post this caption again.`;
   }
-  if (publishBlocked(p)) {
-    if (status.read && status.code === "PUBLISHED") return "Meta reports this container PUBLISHED, so the Reel is live. Do not post it again.";
-    const seen = !status.read ? `Meta's status could not be read (${status.reason}). ` : `Meta reports status ${status.code ?? "none"}, which does not show whether it went out. `;
-    const listed = !live
-      ? ""
-      : live.checked
-        ? `No Reel with this caption shows in the account's recent media yet${live.more ? " (only the newest posts were checked)" : ""}. `
-        : `Recent media could not be checked (${live.reason}). `;
-    return `A publish request was sent at ${p.attempt!.sent_at} and its outcome is unknown. ${seen}${listed}${UNKNOWN_NEXT}`;
+  const ownUnknown = publishBlocked(p);
+  if (ownUnknown && status.read && status.code === "PUBLISHED") {
+    return "Meta reports this container PUBLISHED, so the Reel is live. Do not post it again.";
   }
-  const meaning = status.read ? lifecycle : `Meta's status could not be read (${status.reason}). Call instagram_reel_status again.`;
-  const ready = status.read && status.code === "FINISHED";
-  const acts = ready ? "publishing this one or creating a new Reel" : "creating a new Reel";
+  const publishable = !ownUnknown && status.read && status.code === "FINISHED";
+  const dont = publishable ? "Do not publish this container or create a new Reel with this caption" : "Do not create a new Reel with this caption";
   if (siblings.published.length > 0) {
     const e = siblings.published[0];
     return (
-      `${meaning} But container ${e.container_id}, with the same caption, was published${e.media_id ? ` as media ${e.media_id}` : ""}, even if it does not show in recent media yet. ` +
-      `Do not ${ready ? "publish this one or create a new Reel" : "create a new Reel"} with this caption.`
+      `A Reel with this caption was already published by container ${e.container_id}${e.media_id ? ` as media ${e.media_id}` : ""}, even if it does not show in recent media yet. ` +
+      `${dont}.${ownUnknown ? " Never republish this container." : ""}`
     );
   }
   const why: string[] = [];
+  if (ownUnknown) why.push(`a publish request for this container was sent at ${p.attempt!.sent_at} and its outcome is unknown`);
   if (siblings.unknown.length > 0) {
     const e = siblings.unknown[0];
-    why.push(`container ${e.container_id}, with the same caption, had a publish request sent at ${e.sent_at} whose outcome is unknown, and its Reel may not show in recent media yet`);
+    why.push(`a publish request for container ${e.container_id}, with the same caption, was sent at ${e.sent_at} and its outcome is unknown`);
   }
   if (siblings.unreadable.length > 0) {
-    why.push(`the Reel record ${siblings.unreadable.join(", ")} could not be read, so a container with the same caption whose publish outcome is unknown cannot be ruled out`);
+    why.push(`the Reel record ${siblings.unreadable.join(", ")} could not be read, so a container with this caption whose outcome is unknown cannot be ruled out`);
   }
   if (why.length > 0) {
-    const act = acts.charAt(0).toUpperCase() + acts.slice(1);
+    const seen = [
+      !status.read ? `Meta's status for this container could not be read (${status.reason})` : `Meta reports status ${status.code ?? "none"} for this container`,
+      !live
+        ? undefined
+        : live.checked
+          ? `no Reel with this caption shows in the account's recent media yet${live.more ? " (only the newest posts were checked)" : ""}`
+          : `recent media could not be checked (${live.reason})`,
+    ].filter((x): x is string => x !== undefined);
     return (
-      `${meaning} But ${why.join("; and ")}. ` +
-      `${act} could post the same Reel twice: if no Reel with this caption shows after about 10 minutes, check the account in the Instagram app before ${acts}.`
+      `A Reel with this caption may already be out: ${why.join("; ")}. ${seen.join("; ")}. Meta's listing can lag behind a publish. ` +
+      `${dont} yet: call instagram_reel_status again, and if Meta's status is not PUBLISHED and no Reel with this caption shows after about 10 minutes, check the account in the Instagram app before posting it.` +
+      (ownUnknown ? " Never republish this container." : "")
     );
   }
-  return meaning;
+  if (!status.read) return `Meta's status could not be read (${status.reason}). Call instagram_reel_status again.`;
+  return lifecycle;
 }
 
 // Meta's ISO 8601 time with a +0000-style offset, in ms; undefined when it

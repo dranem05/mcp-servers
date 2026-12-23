@@ -472,33 +472,34 @@ attempt; a damaged one leaves it open.
   those published after it come first, oldest first. The status read and
   the media read run independently, so one failing does not hide the
   other; a call that could read neither is an error.
-- **One set of words for the same facts.** `meaning` comes from Meta's
-  status, the container's publish state and that list, in this order:
-  1. A Reel with the caption is live: `A Reel with this caption is live:
-     <permalink>; do not post it again`, whatever the container's status
-     and whichever container posted it.
-  2. This server's publish request got a media id back: published.
-  3. A publish request's outcome is unknown: `PUBLISHED` from Meta means
-     live; otherwise it says what was and was not seen, and: if Meta's
-     status is not `PUBLISHED` and no Reel with this caption shows after
-     about 10 minutes, check the account in the Instagram app before
-     creating a new Reel. Meta's listing can lag behind a publish, so "not
-     seen yet" is never advice to post again.
-  4. Otherwise, what the status means (processing, ready, failed,
-     expired), followed by what this server's other records on the
-     account with the same caption say:
-     - one was published, from its own publish reply: this caption is
-       already posted (even if recent media does not show it yet), so do
-       not create a new Reel with it, nor publish this one when it is
-       ready;
-     - one has a publish whose outcome is unknown, or a record cannot be
-       read (and so could be one): its Reel may only be lagging, and
-       creating a new Reel (or publishing this one, when it is ready)
-       could post the same Reel twice: check the account first.
+- **One set of words for the same facts.** `meaning` comes only from
+  what the call read (Meta's status and the media list), the container's
+  publish state and this server's other records on the account with the
+  same caption. When anything suggests a Reel with this caption may
+  already be out, it is one verdict about the caption, and the status's
+  own advice (such as "create a new Reel") is left out. In order:
+  1. A Reel with the caption is live in recent media: `A Reel with this
+     caption is live: <permalink>. Do not post it again.`, whatever the
+     container's status and whichever container posted it.
+  2. This container was published, from its own publish reply.
+  3. This container's publish outcome is unknown and Meta reports it
+     `PUBLISHED`: live, do not post it again.
+  4. Another container with the caption was published, from its own
+     publish reply: already published, even if recent media does not show
+     it yet; do not create a new Reel with this caption.
+  5. A Reel with the caption may be out: this container's or another
+     container's publish outcome is unknown, or a record cannot be read
+     (and so could be one). It says what was and was not seen, and not to
+     post it yet: if Meta's status is not `PUBLISHED` and no Reel with this
+     caption shows after about 10 minutes, check the account in the
+     Instagram app before posting it. Meta's listing can lag, so "not seen
+     yet" is never advice to post again.
+  6. Otherwise, what the status means (processing, ready, failed,
+     expired).
 
-     "Publishing this one" is named only when Meta reports this container
-     `FINISHED`. These are warnings only: the status tool does not stop a
-     publish.
+  "Publish this container" is named only when Meta reports it `FINISHED`
+  and no publish request was sent for it. These are reports only: the
+  status tool does not stop a publish.
 
   The caption (empty when none) is stored in each container's record. A
   record without one, or with an empty caption, is not searched.
