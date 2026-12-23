@@ -11,7 +11,7 @@ import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { createServer } from "./server.js";
 import { credentialsPath, writeCredentialsAtomic } from "./credentials.js";
 import { apiErrorFrom, ruploadPost, ruploadUrl } from "./graph.js";
-import { CallBudget, PUBLISH_SETTLE_MS, publishSummary, REEL_MAX_BYTES, ReelRecords, reelRecordDir, validateVideoPath } from "./reels.js";
+import { CallBudget, publishSummary, REEL_MAX_BYTES, ReelRecords, reelRecordDir, validateVideoPath } from "./reels.js";
 import { FAKE_TOKEN, FAKE_USER_ID, FAKE_USER_ID_2, FAKE_USERNAME, fakeFetch, RecordedCall, Route } from "./testing.js";
 
 // Drives the Reel and comment tools through an MCP client against a fake
@@ -620,15 +620,16 @@ test("a media_publish response not on the allowlist never re-enables publishing:
     await h.call("instagram_reel_create", { video_url: VIDEO_URL });
     const r1 = await h.call("instagram_publish_reel", { container_id: CONTAINER_ID });
     assert.match(r1.json.error, /Publish outcome unknown/, label);
-    assert.match(r1.json.error, /Check instagram_reel_status or instagram_recent_media/);
+    assert.match(r1.json.error, /will never publish container \d+ again.*creating a new Reel; never republish this container/);
+    assert.doesNotMatch(r1.json.error, /before trying again/);
     assert.ok(!r1.text.includes(FAKE_TOKEN));
     assert.equal(publishes(r1.calls).length, 1);
     const r2 = await h.call("instagram_publish_reel", { container_id: CONTAINER_ID });
     assert.match(r2.json.error, /already sent .* outcome is unknown/, label);
     assert.equal(r2.calls.length, 0);
-    // A status check right away cannot confirm that nothing was published.
+    // A FINISHED status cannot confirm that nothing was published.
     const st = await h.call("instagram_reel_status", { container_id: CONTAINER_ID });
-    assert.match(st.json.publish_outcome, /outcome is unknown. Check again once 5 minutes have passed/);
+    assert.match(st.json.publish_outcome, /outcome is unknown; Meta reports status FINISHED.*never republish this container/);
     const r3 = await h.call("instagram_publish_reel", { container_id: CONTAINER_ID });
     assert.equal(publishes(r3.calls).length, 0, label);
     assert.equal(outcome(h.dir), "unknown");
@@ -636,9 +637,8 @@ test("a media_publish response not on the allowlist never re-enables publishing:
   }
 });
 
-test("instagram_reel_status settles an unknown publish: PUBLISHED records it as published; FINISHED after the settle time reopens publishing", async () => {
+test("instagram_reel_status records PUBLISHED for an unknown publish; FINISHED, however long after, never reopens publishing", async () => {
   const wall = { now: NOW };
-  const later = () => new Date(NOW.getTime() + PUBLISH_SETTLE_MS);
   {
     let statuses = ["FINISHED"];
     const route = reelRoute({ publish: () => { throw timeoutError(); } });
@@ -665,18 +665,18 @@ test("instagram_reel_status settles an unknown publish: PUBLISHED records it as 
     const h = await harness(reelRoute({ statuses: ["FINISHED"], publish: () => { if (sent++ === 0) throw timeoutError(); return { body: { id: MEDIA_ID } }; } }), tokenDir(), { wall });
     await h.call("instagram_reel_create", { video_url: VIDEO_URL });
     await h.call("instagram_publish_reel", { container_id: CONTAINER_ID });
-    wall.now = new Date(later().getTime() - 1000);
-    const early = await h.call("instagram_reel_status", { container_id: CONTAINER_ID });
-    assert.match(early.json.publish_outcome, /Check again once/);
-    assert.equal(outcome(h.dir), "unknown");
-    wall.now = later();
-    const st = await h.call("instagram_reel_status", { container_id: CONTAINER_ID });
-    assert.match(st.json.publish_outcome, /published nothing/);
-    assert.equal(st.json.recorded.publish.outcome, "not published");
-    const p = await h.call("instagram_publish_reel", { container_id: CONTAINER_ID });
-    assert.equal(p.isError, false, p.text);
-    assert.equal(publishes(p.calls).length, 1);
-    assert.equal(sent, 2);
+    for (const minutes of [1, 5, 60, 23 * 60]) {
+      wall.now = new Date(NOW.getTime() + minutes * 60_000);
+      const st = await h.call("instagram_reel_status", { container_id: CONTAINER_ID });
+      assert.match(st.json.publish_outcome, /outcome is unknown/, `${minutes} min`);
+      assert.match(st.json.meaning, /will not publish it.*creating a new Reel/, `${minutes} min`);
+      assert.equal(st.json.recorded.publish.outcome, "unknown");
+      const p = await h.call("instagram_publish_reel", { container_id: CONTAINER_ID });
+      assert.equal(p.isError, true, `${minutes} min`);
+      assert.match(p.json.error, /never sends another publish request for a container unless Meta refused/);
+      assert.equal(publishes(p.calls).length, 0, `${minutes} min`);
+    }
+    assert.equal(sent, 1);
     await h.close();
   }
 });
@@ -1463,7 +1463,7 @@ test("a write that fails while a publish is being recorded leaves no marker and 
   await h.close();
 });
 
-test("a publish marker whose time cannot be read is settled from its file's time: older than the settle time and FINISHED reopens publishing, younger stays blocked", async () => {
+test("a publish marker whose time cannot be read shows its file's time and stays blocked, however old", async () => {
   for (const contents of ["", "{not json", JSON.stringify({ sent_at: "unknown" })]) {
     for (const old of [true, false]) {
       const label = `${JSON.stringify(contents)} old=${old}`;
@@ -1471,22 +1471,35 @@ test("a publish marker whose time cannot be read is settled from its file's time
       await h.call("instagram_reel_create", { video_url: VIDEO_URL });
       const marker = join(reelRecordDir(h.dir, "test"), `${CONTAINER_ID}.publish-1`);
       writeFileSync(marker, contents, { mode: 0o600 });
-      const at = new Date(NOW.getTime() - (old ? PUBLISH_SETTLE_MS + 1000 : 60_000));
+      const at = new Date(NOW.getTime() - (old ? 6 * 60 * 60_000 : 60_000));
       utimesSync(marker, at, at);
       const st = await h.call("instagram_reel_status", { container_id: CONTAINER_ID });
       const p = await h.call("instagram_publish_reel", { container_id: CONTAINER_ID });
-      if (old) {
-        assert.match(st.json.publish_outcome, /published nothing/, label);
-        assert.equal(p.isError, false, `${label}: ${p.text}`);
-        assert.equal(publishes(p.calls).length, 1, label);
-      } else {
-        assert.match(st.json.publish_outcome, /Check again once/, label);
-        assert.match(st.json.publish_outcome, new RegExp(at.toISOString().replace(/[.]/g, "[.]")), label);
-        assert.equal(p.isError, true, label);
-        assert.equal(p.calls.length, 0, label);
-      }
+      assert.match(st.json.publish_outcome, /outcome is unknown/, label);
+      assert.match(st.json.publish_outcome, new RegExp(at.toISOString().replace(/[.]/g, "[.]")), label);
+      assert.equal(p.isError, true, label);
+      assert.equal(p.calls.length, 0, label);
       await h.close();
     }
+  }
+});
+
+test("only a closure recording Meta's refusal reopens publishing; a damaged or other closure leaves the container blocked", async () => {
+  for (const [contents, reopens] of [
+    [JSON.stringify({ reason: "refused", at: NOW.toISOString(), error_code: 9007, error_subcode: 2207027 }), true],
+    [JSON.stringify({ reason: "not published", at: NOW.toISOString() }), false],
+    ["{not json", false],
+    ["", false],
+  ] as const) {
+    const h = await harness(reelRoute({ statuses: ["FINISHED"] }));
+    await h.call("instagram_reel_create", { video_url: VIDEO_URL });
+    const dir = reelRecordDir(h.dir, "test");
+    writeFileSync(join(dir, `${CONTAINER_ID}.publish-1`), JSON.stringify({ sent_at: NOW.toISOString() }), { mode: 0o600 });
+    writeFileSync(join(dir, `${CONTAINER_ID}.publish-1.closed`), contents, { mode: 0o600 });
+    const p = await h.call("instagram_publish_reel", { container_id: CONTAINER_ID });
+    assert.equal(p.isError, !reopens, `${contents}: ${p.text}`);
+    assert.equal(publishes(p.calls).length, reopens ? 1 : 0, contents);
+    await h.close();
   }
 });
 

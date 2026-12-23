@@ -59,7 +59,6 @@ import {
   COMMENT_MAX,
   definitelyRefused,
   neededMbitPerS,
-  PUBLISH_SETTLE_MS,
   publishBlocked,
   publishSummary,
   readVideo,
@@ -547,7 +546,9 @@ export function createServer(ctx: ServerContext): McpServer {
     return withMessage(
       cause,
       `Publish outcome unknown: the media_publish request for container ${containerId} ${detail}. ` +
-        `The post may or may not have gone out. ${CHECK_RECENT[kind]} before trying again; this server never retries publishing.`
+        (kind === "reel"
+          ? `The Reel may or may not have gone out, and this server will never publish container ${containerId} again. ${UNKNOWN_NEXT}`
+          : `The post may or may not have gone out. ${CHECK_RECENT[kind]} before trying again; this server never retries publishing.`)
     );
   }
 
@@ -892,14 +893,17 @@ export function createServer(ctx: ServerContext): McpServer {
     throw blockedError(containerId, p, outcome);
   }
 
+  const UNKNOWN_NEXT =
+    "Check instagram_reel_status with this container_id (a PUBLISHED status is recorded) and instagram_recent_media. " +
+    "If the Reel is not live, post it again by creating a new Reel; never republish this container.";
+
   function blockedError(containerId: string, p: ReelView["publish"], outcome: string): Error {
     if (p.published) {
       return new Error(`Container ${containerId} was already published${p.published.media_id ? ` as media ${p.published.media_id}` : ""}. ${outcome}`);
     }
     return new Error(
       `A publish request for container ${containerId} was already sent (at ${p.attempt?.sent_at}) and its outcome is unknown, so it may already be published. ` +
-        `This server sends no other publish request for the container until its outcome is known. Check instagram_reel_status with this container_id: ` +
-        `it reports PUBLISHED if the Reel went out, and once the status is still FINISHED ${PUBLISH_SETTLE_MS / 60_000} minutes after the request was sent, it records that nothing was published and the container can be published again. ${outcome}`
+        `This server never sends another publish request for a container unless Meta refused the earlier one. ${UNKNOWN_NEXT} ${outcome}`
     );
   }
 
@@ -926,7 +930,7 @@ export function createServer(ctx: ServerContext): McpServer {
         return "Meta is still processing the video. Check again in about a minute (Meta suggests once a minute, for up to 5 minutes).";
       case "FINISHED":
         return rec && publishBlocked(rec.publish)
-          ? "Ready, but a publish request was already sent for it and its outcome is not yet known, so this server will not publish it for now."
+          ? `Ready, but a publish request was already sent for it and its outcome is unknown, so this server will not publish it. ${UNKNOWN_NEXT}`
           : "Ready to publish with instagram_publish_reel.";
       case "PUBLISHED":
         return `Published${rec?.publish.published?.media_id ? ` as media ${rec.publish.published.media_id}` : ""}. It cannot be published again.`;
@@ -1308,7 +1312,7 @@ export function createServer(ctx: ServerContext): McpServer {
     {
       description:
         "Where a Reel container stands: Meta's status_code (IN_PROGRESS, FINISHED, ERROR, EXPIRED, PUBLISHED), Meta's status detail, what it means and what to do next, plus this server's record of it (created when, from a file or URL, whether the upload finished, whether a publish was sent and its outcome). " +
-        `Sends no request that changes anything at Meta. It settles a publish whose outcome was unknown: PUBLISHED records it as published; still FINISHED ${PUBLISH_SETTLE_MS / 60_000} minutes or more after the request was sent records that nothing was published, so the container can be published again. ` +
+        "Sends no request that changes anything at Meta. For a publish whose outcome was unknown, a PUBLISHED status records it as published; a FINISHED status settles nothing, since it does not show that the publish request failed, so the container stays blocked. " +
         "Meta suggests checking about once a minute, for up to 5 minutes. With no container_id, lists the Reel containers this server created for the account in the last 7 days, from its records only (no request to Meta beyond looking up the account when the credentials file does not record it). " +
         "Arguments other than those listed are refused.",
       inputSchema: strictArgs({
@@ -1380,11 +1384,10 @@ export function createServer(ctx: ServerContext): McpServer {
     }
   );
 
-  // Settles a publish whose outcome is unknown from Meta's status of the
-  // container: PUBLISHED records it as published. Still FINISHED once
-  // PUBLISH_SETTLE_MS have passed since the request was sent confirms it
-  // published nothing, which closes that attempt so the container can be
-  // published again. Returns what was learned, if anything.
+  // Learns what it can about a publish whose outcome is unknown from Meta's
+  // status of the container: PUBLISHED records it as published. Any other
+  // status reopens nothing: only Meta refusing the request shows that it
+  // published nothing (publishRefused). Returns what was learned, if anything.
   function resolvePublish(containerId: string, rec: ReelView, code: string | undefined): string | undefined {
     const p = rec.publish;
     if (p.published) return undefined;
@@ -1392,13 +1395,8 @@ export function createServer(ctx: ServerContext): McpServer {
       reels.markPublished(containerId);
       return "Meta reports the container PUBLISHED; this server recorded it as published.";
     }
-    if (!p.attempt || p.attempt.closed || code !== "FINISHED") return undefined;
-    const age = ctx.now().getTime() - Date.parse(p.attempt.sent_at);
-    if (!(age >= PUBLISH_SETTLE_MS)) {
-      return `A publish request was sent at ${p.attempt.sent_at} and its outcome is unknown. Check again once ${PUBLISH_SETTLE_MS / 60_000} minutes have passed since then: if the status is still FINISHED, nothing was published and the container can be published again.`;
-    }
-    reels.closeAttempt(containerId, p.attempt.n, { reason: "not published", at: ctx.now().toISOString() });
-    return `The publish request sent at ${p.attempt.sent_at} published nothing: the container is still FINISHED ${Math.floor(age / 60_000)} minutes later. It can be published with instagram_publish_reel.`;
+    if (!p.attempt || p.attempt.closed) return undefined;
+    return `A publish request was sent at ${p.attempt.sent_at} and its outcome is unknown; Meta reports status ${code ?? "none"}, which does not show whether it went out. ${UNKNOWN_NEXT}`;
   }
 
   // Records a refusal of media_publish that PUBLISH_DEFINITE_REFUSALS says
@@ -1426,9 +1424,9 @@ export function createServer(ctx: ServerContext): McpServer {
         "Publish a Reel container that Meta reports FINISHED. **Posts publicly**, and cannot be undone through this server (it has no delete tool). " +
         "Refuses, saying which, a container this server did not create, one created on another account, one whose upload is still running, one already published or already sent for publishing (even if that outcome is unknown), and one whose status is not FINISHED (IN_PROGRESS: check again in about a minute). " +
           "A publish request Meta refused with an error that its documentation says publishes nothing (media not ready, daily publishing limit reached) does not count: the container can be published again. " +
-        "Reads the status once, then sends one media_publish request; never retried, and no second one is sent for the container, by this call, a later one or another server process, until the first is known to have published nothing. " +
+        "Reads the status once, then sends one media_publish request; never retried, and no second one is sent for the container, by this call, a later one or another server process, unless Meta refused the first with an error that publishes nothing. " +
         `The call takes at most about ${PUBLISH_BUDGET_MS / 1000} s. A cancel before the publish request stops it with nothing published; after it, the request runs to its result. ` +
-        "If the result says the outcome is unknown, the Reel may be live: check instagram_reel_status with the container_id, which settles the outcome. Counts toward Meta's 100 posts per 24 hours. Needs instagram_content_publish. " +
+        "If the result says the outcome is unknown, the Reel may be live, and this server will not publish that container again: check instagram_reel_status (it records a PUBLISHED status) and instagram_recent_media. Counts toward Meta's 100 posts per 24 hours. Needs instagram_content_publish. " +
         "Arguments other than those listed are refused. dry_run: true checks the inputs and this server's record of the container, and returns the requests that would be sent, without sending any.",
       inputSchema: strictArgs({
         container_id: z.string().regex(/^\d+$/, "container_id must be a numeric container id").describe("The Reel container id from instagram_reel_create"),

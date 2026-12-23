@@ -35,7 +35,7 @@ aborted. Tool errors come back flagged `isError`.
 | `instagram_publish_story` | **Posts publicly.** Publishes one JPEG as a Story. Params: `image_url`, `dry_run` (optional, default false). No caption or alt text; passing either is refused. See [Publishing](#publishing). |
 | `instagram_reel_create` | Starts a Reel; does not publish. Creates a Reel container from a local file (`video_path`, uploaded by this server) or a public `video_url`. Params: one of `video_path` / `video_url`, `caption`, `cover_url`, `thumb_offset` (ms), `share_to_feed`, `dry_run`. Returns the container id, whether the upload finished, and its status. See [Reels](#reels). |
 | `instagram_reel_upload` | Continues a local-file upload that did not finish. Params: `container_id`, `video_path` (the same, unchanged file), `offset` (optional, default 0), `dry_run`. |
-| `instagram_reel_status` | Reads a Reel container's `status_code` and says what to do next, plus this server's record of it; settles a publish whose outcome was unknown (see [Reels](#reels)). Sends nothing that changes anything at Meta. Params: `container_id`; omit it to list the containers this server created for the account in the last 7 days. |
+| `instagram_reel_status` | Reads a Reel container's `status_code` and says what to do next, plus this server's record of it; records a publish whose outcome was unknown as published when Meta reports `PUBLISHED` (see [Reels](#reels)). Sends nothing that changes anything at Meta. Params: `container_id`; omit it to list the containers this server created for the account in the last 7 days. |
 | `instagram_publish_reel` | **Posts publicly.** Publishes a Reel container that Meta reports `FINISHED`, once. Params: `container_id`, `dry_run`. |
 | `instagram_post_comment` | **Posts publicly.** One comment on the account's own post or Reel (for example a first comment). Params: `media_id`, `message`, `dry_run`. |
 
@@ -420,7 +420,9 @@ There is no shared file and no lock: server processes (one per session)
 working on different containers never touch the same file. A container's
 files are removed 7 days after it was created, or, when its record file
 cannot be read, 7 days after that file was last written. A publish marker
-whose time cannot be read counts as sent when its file was last written.
+whose time cannot be read is shown as sent when its file was last
+written. Only a `.closed` marker that records Meta's refusal closes an
+attempt; a damaged one leaves it open.
 
 - **After a timeout or cancel** the client may never see a result.
   `instagram_reel_status` with no `container_id` lists the recorded
@@ -448,14 +450,15 @@ whose time cannot be read counts as sent when its file was last written.
   | 400 | 9 | 2207042 | The account reached its daily publishing limit. |
 
   That closes the attempt, and the container can be published again.
-  Anything else (another code or subcode, including transient ones such
+  Nothing else closes an attempt. Anything else (another code or subcode, including transient ones such
   as 1, 2 or -1, a 5xx, a reply without Meta's error object, a timeout or
   a network error) leaves the outcome unknown and the container blocked.
-- **Settling an unknown outcome:** call `instagram_reel_status` with the
-  `container_id`. If Meta reports `PUBLISHED`, the container is recorded
-  as published. If it still reports `FINISHED` 5 minutes or more after the
-  request was sent, nothing was published: the attempt is closed and the
-  container can be published again. Before then it says when to check.
+- **An unknown outcome is never reopened.** `instagram_reel_status` with
+  the `container_id` records the container as published if Meta reports
+  `PUBLISHED`. A `FINISHED` status, however long after the request, does
+  not show that the request failed, so the container stays blocked for
+  good. Check `instagram_recent_media`; if the Reel is not live, post it
+  by creating a new Reel. This server never republishes that container.
 - **One upload, one publish and one comment at a time** per server.
 
 ### Comments
@@ -547,9 +550,8 @@ follows, `NON_FOLLOWER` is unfollows).
   an interrupted upload is accepted; Meta's reply shapes for the upload
   and for an upload error; the `status` field's text; that comment
   `owner` is returned; the comment length limit; that the two allowlisted
-  refusals arrive with those codes and subcodes; and that a container
-  still `FINISHED` 5 minutes after a `media_publish` without a reply was
-  not published.
+  refusals arrive with those codes and subcodes; and that a published
+  container reports `PUBLISHED`.
 
 ## Development
 

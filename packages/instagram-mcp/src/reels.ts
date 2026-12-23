@@ -24,11 +24,6 @@ export const RECORD_RETAIN_DAYS = 7;
 export const UPLOAD_TAIL_MS = 3_000;
 // The longest an upload request can get in one call.
 export const UPLOAD_MAX_MS = PUBLISH_BUDGET_MS - UPLOAD_TAIL_MS;
-// How long after a publish request was sent a FINISHED status is taken to
-// confirm that it published nothing. Far longer than the request's own
-// timeout, so the request has ended on both sides before its container can
-// be published again.
-export const PUBLISH_SETTLE_MS = 5 * 60_000;
 
 // Meta's error replies to media_publish that mean the request published
 // nothing, so the container may be published again. A code qualifies only
@@ -187,9 +182,10 @@ export interface ReelRecord {
   upload_timeouts?: number;
 }
 
-// Why a publish attempt is known to have published nothing.
+// Why a publish attempt is known to have published nothing: Meta refused
+// it with one of PUBLISH_DEFINITE_REFUSALS. Nothing else closes an attempt.
 export interface Closure {
-  reason: "refused" | "not published";
+  reason: "refused";
   at: string;
   error_code?: number;
   error_subcode?: number;
@@ -397,11 +393,14 @@ export class ReelRecords {
     if (n > 0) {
       const sent = this.readJson(this.file(id, `.publish-${n}`));
       const closed = this.readJson(this.file(id, `.publish-${n}.closed`));
-      // A marker whose time cannot be read is taken as sent when its file
-      // was written, so the attempt can still be settled.
+      // A marker whose time cannot be read is shown as sent when its file
+      // was written.
       const path = this.file(id, `.publish-${n}`);
       const sentAt = typeof sent?.sent_at === "string" && !Number.isNaN(Date.parse(sent.sent_at)) ? sent.sent_at : this.mtimeIso(path);
-      out.attempt = { n, sent_at: sentAt, ...(closed ? { closed: closed as Closure } : {}) };
+      // Only a closure recording Meta's refusal closes the attempt; a
+      // damaged or different one leaves it open, so the container stays
+      // blocked.
+      out.attempt = { n, sent_at: sentAt, ...(closed?.reason === "refused" ? { closed: closed as Closure } : {}) };
     }
     return out;
   }
