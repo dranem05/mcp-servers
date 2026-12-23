@@ -81,6 +81,8 @@ class FakeGoogle {
   // When set, the playlist listing does not show items yet, as YouTube's
   // can for a few seconds after an insert.
   playlistListLags = false;
+  // When set, a playlist insert is stored but its answer never arrives.
+  playlistInsertAnswerLost = false;
   captionBody: Buffer | undefined;
   // When set, chunk PUTs answer with this error body (to check redaction).
   chunkErrorBody: string | undefined;
@@ -220,6 +222,7 @@ class FakeGoogle {
         snippet: { ...req.snippet, position: this.playlistStoredPosition ?? req.snippet.position ?? this.playlistItems.length },
       };
       this.playlistItems.push(item);
+      if (this.playlistInsertAnswerLost) return Promise.reject(new TypeError("fetch failed"));
       return this.unreadableInsertBody ? unreadable(200) : response(200, {}, JSON.stringify(item));
     }
     throw new Error(`unexpected request ${init.method} ${url}`);
@@ -1418,6 +1421,29 @@ test("a playlist add repeated while YouTube's listing still lags reports the ite
 
   // Past the window, the listing alone decides.
   wall.t += 11 * 60_000;
+  const later = await call(h, "youtube_playlist_add", args);
+  assert.equal(later.inserted, true);
+});
+
+test("a playlist add whose answer was lost holds off a quick retry while the listing lags, then lets the listing decide", async () => {
+  const wall = { t: Date.parse("2030-01-01T00:00:00Z") };
+  const google = new FakeGoogle();
+  google.playlistListLags = true;
+  google.playlistInsertAnswerLost = true;
+  const h = await harness(undefined, google, { wall });
+  const args = { videoId: VIDEO_ID, playlistId: "PLfakefakefakefake01" };
+  const first = await call(h, "youtube_playlist_add", args);
+  assert.match(first.error, /may or may not have taken effect/);
+  google.playlistInsertAnswerLost = false;
+
+  const again = await call(h, "youtube_playlist_add", args);
+  assert.equal(again.inserted, false);
+  assert.equal(again.mayAlreadyBeInPlaylist, true);
+  assert.match(again.note, /answer was lost/);
+  assert.equal(google.requests.filter((r) => r.method === "POST").length, 1, "the quick retry inserted nothing");
+
+  // After the short hold, an add that never showed up is made.
+  wall.t += 3 * 60_000;
   const later = await call(h, "youtube_playlist_add", args);
   assert.equal(later.inserted, true);
 });

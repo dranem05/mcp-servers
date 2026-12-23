@@ -1169,8 +1169,12 @@ export function createServer(ctx: ServerContext): McpServer {
   // Playlist items this server added, by playlist and video. YouTube's
   // playlist listing can lag behind an insert by a few seconds, so a retry
   // soon after an add may not see it there; this memory covers that window.
+  // An add whose answer was lost may or may not have landed; it is held
+  // only long enough to cover the listing's lag, after which the listing
+  // alone decides, so an add that never landed is not blocked for long.
   const RECENT_ADD_WINDOW_MS = 10 * 60_000;
-  const recentPlaylistAdds = new Map<string, { playlistItemId?: string; position?: number; at: number }>();
+  const UNCONFIRMED_ADD_WINDOW_MS = 2 * 60_000;
+  const recentPlaylistAdds = new Map<string, { playlistItemId?: string; position?: number; at: number; unconfirmed?: boolean }>();
   const playlistAddKey = (playlistId: string, videoId: string) => `${playlistId} ${videoId}`;
 
   server.registerTool(
@@ -1179,7 +1183,7 @@ export function createServer(ctx: ServerContext): McpServer {
       description:
         "Add a video to a playlist (playlistItems.insert). " +
         "Before inserting, it checks whether the video is already in the playlist and, if so, reports the existing item instead of adding a duplicate, so calling again after an unclear outcome is safe. " +
-        "YouTube's playlist listing can take a few seconds to show a new item, so this server also remembers the items it added in the last 10 minutes and reports one of those as already there even when the listing does not show it yet. " +
+        "YouTube's playlist listing can take a few seconds to show a new item, so this server also remembers the items it added in the last 10 minutes and reports one of those as already there even when the listing does not show it yet; an add whose answer was lost is held for 2 minutes, during which a retry inserts nothing. " +
         "position (0-based) applies only to playlists sorted manually; the result reports the position YouTube stored and says if it differs. " +
         "Costs 50 quota units for the insert plus 1 for the check. " +
         BUDGET_NOTE +
@@ -1227,8 +1231,18 @@ export function createServer(ctx: ServerContext): McpServer {
         const existing = ((await readJson(listed))?.items ?? [])[0];
         const key = playlistAddKey(playlistId, videoId);
         const recent = recentPlaylistAdds.get(key);
-        if (recent && now().getTime() - recent.at >= RECENT_ADD_WINDOW_MS) recentPlaylistAdds.delete(key);
-        if (!existing && recent && now().getTime() - recent.at < RECENT_ADD_WINDOW_MS) {
+        const window = recent?.unconfirmed ? UNCONFIRMED_ADD_WINDOW_MS : RECENT_ADD_WINDOW_MS;
+        if (recent && now().getTime() - recent.at >= window) recentPlaylistAdds.delete(key);
+        if (!existing && recent?.unconfirmed && now().getTime() - recent.at < window) {
+          return safeResult({
+            inserted: false,
+            mayAlreadyBeInPlaylist: true,
+            videoId,
+            playlistId,
+            note: `This server sent an add of this video to this playlist ${Math.round((now().getTime() - recent.at) / 1000)} s ago but its answer was lost, and YouTube's listing, which can lag an insert by seconds, does not show it yet. Nothing was inserted. Call again after ${UNCONFIRMED_ADD_WINDOW_MS / 60_000} minutes: if the listing still does not show the video then, the add is made.`,
+          });
+        }
+        if (!existing && recent && now().getTime() - recent.at < window) {
           return safeResult({
             inserted: false,
             alreadyInPlaylist: true,
@@ -1264,7 +1278,10 @@ export function createServer(ctx: ServerContext): McpServer {
             extra.signal
           );
         } catch (e) {
-          if (e instanceof NoResponseError) throw insertOutcomeUnknown("playlistItems.insert", e);
+          if (e instanceof NoResponseError) {
+            recentPlaylistAdds.set(playlistAddKey(playlistId, videoId), { at: now().getTime(), unconfirmed: true });
+            throw insertOutcomeUnknown("playlistItems.insert", e);
+          }
           throw e;
         }
         if (res.status !== 200 && res.status !== 201) throw await apiError(res, "Adding the video to the playlist");

@@ -21,7 +21,7 @@ and live broadcasts.
 | `youtube_channel_uploads` | List the authorized channel's uploads, newest first, including private, unlisted and scheduled videos, with privacy, `publishAt`, upload status and duration; paged with `pageToken`. Read-only; the way to find a video's ID without a link. |
 | `youtube_comments_list` | List a video's top-level comments with all their replies: author, author channel ID, plain text, times, likes, and whether the video's own channel wrote it. Can list comments held for review. Stops after about 40 s or on cancel and returns what it has, marking threads whose replies were not all fetched. Read-only; use it to read back a posted comment or reply. Cannot show pins (see below). |
 | `youtube_video_update_metadata` | Change any of title, privacyStatus, categoryId, selfDeclaredMadeForKids, recordingDate without disturbing anything else. Write tool. |
-| `youtube_video_set_publish_time` | Set, change or clear (`null`) a private video's scheduled publish time, leaving every other status field as it is, and read the result back. Write tool. |
+| `youtube_video_set_publish_time` | Set, change or clear (`null`) a private video's scheduled publish time, leaving every other status field as it is; reports the publish time YouTube's answer shows. Write tool. |
 | `youtube_video_set_thumbnail` | Upload a local JPEG or PNG (up to 2 MiB) as a video's custom thumbnail. Write tool. |
 | `youtube_video_upload` | Upload a local video file (resumable, in chunks), with title, description, tags, category, privacy, scheduled `publishAt`, made-for-kids and subscriber notification. Reports what YouTube stored. Write tool. |
 | `youtube_video_upload_continue` | Carry on, or learn the outcome of, an upload a previous call started for the same file. Write tool. |
@@ -271,7 +271,9 @@ itself, rejecting a write to a resource the channel does not own.
   item instead of inserting (50 units). YouTube's playlist listing can take
   a few seconds to show a new item, so the playlist tool also remembers the
   items this server process added in the last 10 minutes and reports one of
-  those as already there. So when an insert's answer is lost,
+  those as already there. An add whose answer was lost is held for 2
+  minutes: a retry in that time inserts nothing and says the item may
+  already be there; after it, the listing alone decides. So when an insert's answer is lost,
   calling again is safe; when Google accepted an insert but its response
   body could not be read, the result says so. Caption files must be SubRip or WebVTT with timed
   cues (the API no longer syncs untimed transcripts), valid UTF-8 and at
