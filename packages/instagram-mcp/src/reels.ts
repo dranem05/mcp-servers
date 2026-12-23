@@ -163,6 +163,60 @@ export function readWithin(
 
 export type UploadState = "not started" | "incomplete" | "complete";
 
+// How far before the container's recorded creation a Reel's timestamp may
+// be and still count, for clocks that differ between this machine and Meta.
+export const CLOCK_SLACK_MS = 5 * 60_000;
+
+export interface MediaItem {
+  id?: unknown;
+  caption?: unknown;
+  timestamp?: unknown;
+  permalink?: unknown;
+  media_product_type?: unknown;
+}
+
+export interface ReelMatch {
+  media_id: string;
+  permalink?: string;
+  timestamp: string;
+}
+
+// Captions as Meta may hand them back: line endings unified and outer
+// whitespace dropped. Nothing else is changed.
+export function normalizeCaption(text: string): string {
+  return text.replace(/\r\n?/g, "\n").trim();
+}
+
+// The account's Reels, among `media`, that could be the container's: a
+// REELS item published no earlier than CLOCK_SLACK_MS before the container
+// was created, whose caption equals the container's (both normalized; a
+// container without a caption matches only a Reel without one). Oldest
+// first. Meta's timestamps look like 2026-12-15T17:01:24+0000.
+export function matchPublishedReel(media: MediaItem[], caption: string | undefined, createdAt: string): ReelMatch[] {
+  const from = Date.parse(createdAt) - CLOCK_SLACK_MS;
+  if (Number.isNaN(from)) return [];
+  const want = normalizeCaption(caption ?? "");
+  const out: ReelMatch[] = [];
+  for (const m of media) {
+    if (typeof m?.id !== "string" || m.media_product_type !== "REELS" || typeof m.timestamp !== "string") continue;
+    const at = parseMetaTime(m.timestamp);
+    if (at === undefined || at < from) continue;
+    const got = normalizeCaption(typeof m.caption === "string" ? m.caption : "");
+    if (got !== want) continue;
+    out.push({ media_id: m.id, ...(typeof m.permalink === "string" ? { permalink: m.permalink } : {}), timestamp: m.timestamp });
+  }
+  return out.sort((a, b) => parseMetaTime(a.timestamp)! - parseMetaTime(b.timestamp)!);
+}
+
+// Meta's ISO 8601 time with a +0000-style offset, in ms; undefined when it
+// is not one.
+export function parseMetaTime(text: string): number | undefined {
+  const m = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})([+-]\d{2}):?(\d{2})$/.exec(text);
+  if (!m) return undefined;
+  const ms = Date.parse(`${m[1]}${m[2]}:${m[3]}`);
+  return Number.isNaN(ms) ? undefined : ms;
+}
+
 // What this server knows about one container when it was created, plus
 // the progress of its upload. Written once at create, then changed only by
 // the calls that upload to it.
@@ -180,6 +234,9 @@ export interface ReelRecord {
   upload?: Exclude<UploadState, "complete">;
   // How many upload requests for this container got no reply in time.
   upload_timeouts?: number;
+  // The caption sent with the container, to find the Reel among recent
+  // media when a publish result was lost.
+  caption?: string;
 }
 
 // Why a publish attempt is known to have published nothing: Meta refused
@@ -241,6 +298,7 @@ function isRecord(r: any, id: string): r is ReelRecord {
     r !== null &&
     typeof r === "object" &&
     r.container_id === id &&
+    (r.caption === undefined || typeof r.caption === "string") &&
     typeof r.account_id === "string" &&
     typeof r.created_at === "string" &&
     (r.source === "file" || r.source === "url")

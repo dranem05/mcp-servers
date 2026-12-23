@@ -11,7 +11,7 @@ import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { createServer } from "./server.js";
 import { credentialsPath, writeCredentialsAtomic } from "./credentials.js";
 import { apiErrorFrom, ruploadPost, ruploadUrl } from "./graph.js";
-import { CallBudget, publishSummary, REEL_MAX_BYTES, ReelRecords, reelRecordDir, validateVideoPath } from "./reels.js";
+import { CallBudget, matchPublishedReel, parseMetaTime, publishSummary, REEL_MAX_BYTES, ReelRecords, reelRecordDir, validateVideoPath } from "./reels.js";
 import { FAKE_TOKEN, FAKE_USER_ID, FAKE_USER_ID_2, FAKE_USERNAME, fakeFetch, RecordedCall, Route } from "./testing.js";
 
 // Drives the Reel and comment tools through an MCP client against a fake
@@ -139,6 +139,7 @@ function reelRoute(opts: {
   upload?: Reply | ((u: URL, c: RecordedCall) => Reply | Promise<Reply>);
   publish?: Reply | (() => Reply);
   details?: Reply;
+  recent?: Reply | (() => Reply);
 } = {}): Route {
   const statuses = opts.statuses ?? ["FINISHED"];
   let checks = 0;
@@ -157,6 +158,10 @@ function reelRoute(opts: {
     if (c.method === "GET" && u.pathname === CONTAINER_PATH) {
       const status = statuses[Math.min(checks++, statuses.length - 1)];
       return { body: status === undefined ? { id: CONTAINER_ID } : { status_code: status, id: CONTAINER_ID } };
+    }
+    if (c.method === "GET" && u.pathname === MEDIA_PATH) {
+      const r = opts.recent ?? { body: { data: [] } };
+      return typeof r === "function" ? r() : r;
     }
     if (c.method === "GET" && u.pathname === MEDIA_ID_PATH) {
       return opts.details ?? { body: { id: MEDIA_ID, permalink: "https://www.instagram.com/reel/AAA/", media_type: "VIDEO", timestamp: "2026-06-25T15:00:00+0000" } };
@@ -491,8 +496,8 @@ test("instagram_reel_status reports in-progress, finished, errored, expired and 
     await h.call("instagram_reel_create", { video_url: VIDEO_URL });
     const r = await h.call("instagram_reel_status", { container_id: CONTAINER_ID });
     assert.equal(r.isError, false, r.text);
-    assert.equal(r.calls.length, 1);
-    assert.equal(r.calls[0].method, "GET");
+    // PUBLISHED with no known media id also looks for the Reel in recent media.
+    assert.deepEqual(r.calls.map(sig), status === "PUBLISHED" ? [`GET ${CONTAINER_PATH}`, `GET ${MEDIA_PATH}`] : [`GET ${CONTAINER_PATH}`]);
     assert.match(r.json.status_code, shown);
     assert.match(r.json.meaning, meaning);
     if (status === "ERROR") assert.equal(r.json.status, "Error: 2207026");
@@ -679,6 +684,100 @@ test("instagram_reel_status records PUBLISHED for an unknown publish; FINISHED, 
     assert.equal(sent, 1);
     await h.close();
   }
+});
+
+test("matchPublishedReel finds the Reel by caption and time: line endings and outer spaces ignored, other types, earlier posts and other captions not", () => {
+  const created = "2026-12-29T17:00:00.000Z";
+  const reel = (id: string, timestamp: string, caption?: string, type = "REELS") => ({ id, timestamp, media_product_type: type, permalink: `https://www.instagram.com/reel/${id}/`, ...(caption !== undefined ? { caption } : {}) });
+  const media = [
+    reel("5", "2026-12-29T17:20:00+0000", "Line one\r\nline two  "),
+    reel("4", "2026-12-29T17:10:00+0000", "Line one\nline two"),
+    reel("3", "2026-12-29T17:10:00+0000", "Line one\nline two", "FEED"),
+    reel("2", "2026-12-29T16:56:00+0000", "Line one\nline two"),
+    reel("1", "2026-12-29T16:50:00+0000", "Line one\nline two"),
+    reel("6", "2026-12-29T17:30:00+0000", "Line one, line two"),
+    reel("7", "2026-12-29T17:40:00+0000"),
+    { id: 8, timestamp: "2026-12-29T17:40:00+0000", media_product_type: "REELS", caption: "Line one\nline two" },
+  ];
+  // Within 5 minutes before creation still counts (clock differences); 10 minutes before does not.
+  assert.deepEqual(matchPublishedReel(media, "Line one\nline two", created).map((m) => m.media_id), ["2", "4", "5"]);
+  assert.deepEqual(matchPublishedReel(media, undefined, created).map((m) => m.media_id), ["7"]);
+  assert.deepEqual(matchPublishedReel(media, "Something else", created), []);
+  assert.deepEqual(matchPublishedReel(media, "Line one\nline two", "not a date"), []);
+  assert.equal(parseMetaTime("2026-12-15T17:01:24+0000"), Date.parse("2026-12-15T17:01:24Z"));
+  assert.equal(parseMetaTime("2026-12-15T09:01:24-0800"), Date.parse("2026-12-15T17:01:24Z"));
+  assert.equal(parseMetaTime("yesterday"), undefined);
+});
+
+test("after a lost publish result, instagram_reel_status finds the live Reel by caption, records it as published and never publishes", async () => {
+  const caption = "Dr. Example's take\n#tag";
+  const recent = { body: { data: [
+    { id: "18000000000000300", caption, timestamp: "2026-06-25T15:00:40+0000", media_product_type: "REELS", permalink: "https://www.instagram.com/reel/LIVE/" },
+    { id: "18000000000000301", caption: "older", timestamp: "2026-06-20T15:00:40+0000", media_product_type: "REELS" },
+  ] } };
+  const h = await harness(reelRoute({ publish: () => { throw timeoutError(); }, recent }));
+  await h.call("instagram_reel_create", { video_url: VIDEO_URL, caption });
+  const p = await h.call("instagram_publish_reel", { container_id: CONTAINER_ID });
+  assert.match(p.json.error, /Publish outcome unknown/);
+  const st = await h.call("instagram_reel_status", { container_id: CONTAINER_ID });
+  assert.equal(st.isError, false, st.text);
+  const list = st.calls.find((c) => c.url.pathname === MEDIA_PATH)!;
+  assert.equal(list.method, "GET");
+  assert.equal(list.url.searchParams.get("fields"), "id,caption,timestamp,permalink,media_product_type");
+  assert.equal(list.url.searchParams.get("since"), String(Math.floor(NOW.getTime() / 1000) - 300));
+  assert.deepEqual(
+    { found: st.json.live_check.found, media_id: st.json.live_check.media_id, permalink: st.json.live_check.permalink },
+    { found: true, media_id: "18000000000000300", permalink: "https://www.instagram.com/reel/LIVE/" }
+  );
+  assert.match(st.json.live_check.note, /recorded the container as published/);
+  assert.equal(outcome(h.dir), "published");
+  assert.equal(store(h.dir).get(CONTAINER_ID)!.publish.published!.media_id, "18000000000000300");
+  const again = await h.call("instagram_publish_reel", { container_id: CONTAINER_ID });
+  assert.match(again.json.error, /already published as media 18000000000000300/);
+  assert.equal(again.calls.length, 0);
+  // Once the media id is known, no further lookups are made.
+  const st2 = await h.call("instagram_reel_status", { container_id: CONTAINER_ID });
+  assert.equal(st2.calls.some((c) => c.url.pathname === MEDIA_PATH), false);
+  await h.close();
+});
+
+test("when the Reel is not in recent media yet, or recent media cannot be read, the container stays blocked and nothing is published", async () => {
+  for (const [recent, found, note] of [
+    [{ body: { data: [{ id: "18000000000000300", caption: "another caption", timestamp: "2026-06-25T15:00:40+0000", media_product_type: "REELS" }] } }, false, /Not live yet.*check again in a minute or two.*still will not publish/],
+    [{ body: { data: [], paging: { next: "https://graph.facebook.com/v27.0/x/media?after=1" } } }, false, /Not live yet.*there are more/],
+    [{ status: 500, body: { error: { message: "Service unavailable", code: 2 } } }, "not checked", /could not be read.*again/],
+  ] as const) {
+    let sent = 0;
+    const h = await harness(reelRoute({ publish: () => { sent++; throw timeoutError(); }, recent }));
+    await h.call("instagram_reel_create", { video_url: VIDEO_URL, caption: "Dr. Example's take" });
+    await h.call("instagram_publish_reel", { container_id: CONTAINER_ID });
+    const st = await h.call("instagram_reel_status", { container_id: CONTAINER_ID });
+    assert.equal(st.isError, false, st.text);
+    assert.equal(st.json.live_check.found, found);
+    assert.match(st.json.live_check.note, note);
+    assert.equal(outcome(h.dir), "unknown");
+    const p = await h.call("instagram_publish_reel", { container_id: CONTAINER_ID });
+    assert.equal(p.isError, true);
+    assert.equal(publishes(p.calls).length, 0);
+    assert.equal(sent, 1);
+    await h.close();
+  }
+});
+
+test("several matching Reels: the earliest is recorded and the rest are listed", async () => {
+  const caption = "Same caption";
+  const recent = { body: { data: [
+    { id: "18000000000000302", caption, timestamp: "2026-06-25T15:05:00+0000", media_product_type: "REELS" },
+    { id: "18000000000000301", caption, timestamp: "2026-06-25T15:01:00+0000", media_product_type: "REELS" },
+  ] } };
+  const h = await harness(reelRoute({ publish: () => { throw timeoutError(); }, recent }));
+  await h.call("instagram_reel_create", { video_url: VIDEO_URL, caption });
+  await h.call("instagram_publish_reel", { container_id: CONTAINER_ID });
+  const st = await h.call("instagram_reel_status", { container_id: CONTAINER_ID });
+  assert.equal(st.json.live_check.media_id, "18000000000000301");
+  assert.deepEqual(st.json.live_check.other_matches.map((m: any) => m.media_id), ["18000000000000302"]);
+  assert.match(st.json.live_check.note, /2 Reels match/);
+  await h.close();
 });
 
 test("instagram_publish_reel: a cancel before the publish request sends nothing more; the publish request gets 15 s", async () => {

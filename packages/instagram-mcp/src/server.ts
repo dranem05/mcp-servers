@@ -56,8 +56,10 @@ import {
 import {
   BlockedError,
   CallBudget,
+  CLOCK_SLACK_MS,
   COMMENT_MAX,
   definitelyRefused,
+  matchPublishedReel,
   neededMbitPerS,
   publishBlocked,
   publishSummary,
@@ -893,9 +895,11 @@ export function createServer(ctx: ServerContext): McpServer {
     throw blockedError(containerId, p, outcome);
   }
 
+  const LIVE_CHECK_TIMEOUT_MS = 10_000;
+  const LIVE_CHECK_LIMIT = 50;
   const UNKNOWN_NEXT =
-    "Check instagram_reel_status with this container_id (a PUBLISHED status is recorded) and instagram_recent_media. " +
-    "If the Reel is not live, post it again by creating a new Reel; never republish this container.";
+    "Check instagram_reel_status with this container_id: it records a PUBLISHED status, and looks for the Reel among the account's recent media by its caption. " +
+    "If it stays not live, post it again by creating a new Reel; never republish this container.";
 
   function blockedError(containerId: string, p: ReelView["publish"], outcome: string): Error {
     if (p.published) {
@@ -1181,6 +1185,7 @@ export function createServer(ctx: ServerContext): McpServer {
             created_at: ctx.now().toISOString(),
             source: file ? "file" : "url",
             ...(file ? { video_path: file.path, file_size: file.size, file_mtime_ms: file.mtimeMs, upload: "not started" as const } : {}),
+            ...(caption !== undefined ? { caption } : {}),
           };
           try {
             reels.add(rec);
@@ -1313,6 +1318,7 @@ export function createServer(ctx: ServerContext): McpServer {
       description:
         "Where a Reel container stands: Meta's status_code (IN_PROGRESS, FINISHED, ERROR, EXPIRED, PUBLISHED), Meta's status detail, what it means and what to do next, plus this server's record of it (created when, from a file or URL, whether the upload finished, whether a publish was sent and its outcome). " +
         "Sends no request that changes anything at Meta. For a publish whose outcome was unknown, a PUBLISHED status records it as published; a FINISHED status settles nothing, since it does not show that the publish request failed, so the container stays blocked. " +
+        "For such a container (or a PUBLISHED one with no known media id) it also reads the account's recent media and looks for a Reel with the container's caption published after the container was created: live_check reports it with its media_id and permalink and records the container as published, or says it is not live yet (Meta's listing can lag; check again in a minute or two). It never publishes. " +
         "Meta suggests checking about once a minute, for up to 5 minutes. With no container_id, lists the Reel containers this server created for the account in the last 7 days, from its records only (no request to Meta beyond looking up the account when the credentials file does not record it). " +
         "Arguments other than those listed are refused.",
       inputSchema: strictArgs({
@@ -1364,12 +1370,18 @@ export function createServer(ctx: ServerContext): McpServer {
         }
         const resolved = rec && rec.account_id === id ? resolvePublish(container_id, rec, s.code) : undefined;
         if (resolved) rec = reels.get(container_id);
+        let liveCheck: Record<string, unknown> | undefined;
+        if (rec && rec.account_id === id && (publishBlocked(rec.publish) && !rec.publish.published?.media_id)) {
+          liveCheck = await findLiveReel(rec, id, token, budget, signal);
+          if (liveCheck.found === true) rec = reels.get(container_id);
+        }
         const out: Record<string, unknown> = {
           container_id,
           status_code: s.shown,
           ...(s.status !== undefined ? { status: s.status } : {}),
           meaning: statusMeaning(s.code, rec),
           ...(resolved ? { publish_outcome: resolved } : {}),
+          ...(liveCheck ? { live_check: liveCheck } : {}),
         };
         if (rec) out.recorded = describe(rec);
         if (!rec) {
@@ -1397,6 +1409,61 @@ export function createServer(ctx: ServerContext): McpServer {
     }
     if (!p.attempt || p.attempt.closed) return undefined;
     return `A publish request was sent at ${p.attempt.sent_at} and its outcome is unknown; Meta reports status ${code ?? "none"}, which does not show whether it went out. ${UNKNOWN_NEXT}`;
+  }
+
+  // Looks for the container's Reel among the account's recent media, for a
+  // publish whose result was lost (or a PUBLISHED container with no known
+  // media id): a Reel whose caption matches the container's, published
+  // after the container was created. A match is recorded as published,
+  // which only ever blocks the container further. Reads only; never
+  // publishes. Meta's listing can lag behind a publish, so finding nothing
+  // is reported as "not live yet", not as "not published".
+  async function findLiveReel(rec: ReelView, accountId: string, token: string, budget: CallBudget, signal: AbortSignal): Promise<Record<string, unknown>> {
+    const timeout = budget.requestTimeout(LIVE_CHECK_TIMEOUT_MS);
+    if (signal.aborted || timeout === undefined) {
+      return { found: "not checked", note: "This call had no time left to read recent media. Call instagram_reel_status again." };
+    }
+    const since = Math.floor((Date.parse(rec.created_at) - CLOCK_SLACK_MS) / 1000);
+    let body: any;
+    try {
+      body = await graphGet(
+        ctx.fetch,
+        url(`${accountId}/media`, { fields: "id,caption,timestamp,permalink,media_product_type", since, limit: LIVE_CHECK_LIMIT }),
+        token,
+        timeout,
+        "publish"
+      );
+    } catch (e) {
+      return { found: "not checked", note: `Recent media could not be read: ${messageOf(e)}. Call instagram_reel_status again.` };
+    }
+    const media = Array.isArray(body?.data) ? body.data : [];
+    const matches = matchPublishedReel(media, rec.caption, rec.created_at);
+    if (matches.length === 0) {
+      const more = typeof body?.paging?.next === "string" ? ` Only the newest ${media.length} posts since the container was created were checked; there are more.` : "";
+      return {
+        found: false,
+        note:
+          `Not live yet: no Reel with this container's caption has appeared in the account's recent media since it was created.${more} ` +
+          "Meta's listing can lag behind a publish, so check again in a minute or two with instagram_reel_status. This server still will not publish this container.",
+      };
+    }
+    const first = matches[0];
+    let note = `Live: a Reel with this container's caption was published at ${first.timestamp}.`;
+    try {
+      reels.markPublished(rec.container_id, first.media_id);
+      note += " This server recorded the container as published.";
+    } catch (e) {
+      note += ` Recording it as published failed (${messageOf(e)}); the container stays blocked anyway.`;
+    }
+    if (matches.length > 1) note += ` ${matches.length} Reels match; the earliest is shown, and the others are in other_matches.`;
+    return {
+      found: true,
+      media_id: first.media_id,
+      ...(first.permalink ? { permalink: first.permalink } : {}),
+      timestamp: first.timestamp,
+      ...(matches.length > 1 ? { other_matches: matches.slice(1) } : {}),
+      note,
+    };
   }
 
   // Records a refusal of media_publish that PUBLISH_DEFINITE_REFUSALS says

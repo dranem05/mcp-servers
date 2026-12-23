@@ -35,7 +35,7 @@ aborted. Tool errors come back flagged `isError`.
 | `instagram_publish_story` | **Posts publicly.** Publishes one JPEG as a Story. Params: `image_url`, `dry_run` (optional, default false). No caption or alt text; passing either is refused. See [Publishing](#publishing). |
 | `instagram_reel_create` | Starts a Reel; does not publish. Creates a Reel container from a local file (`video_path`, uploaded by this server) or a public `video_url`. Params: one of `video_path` / `video_url`, `caption`, `cover_url`, `thumb_offset` (ms), `share_to_feed`, `dry_run`. Returns the container id, whether the upload finished, and its status. See [Reels](#reels). |
 | `instagram_reel_upload` | Continues a local-file upload that did not finish. Params: `container_id`, `video_path` (the same, unchanged file), `offset` (optional, default 0), `dry_run`. |
-| `instagram_reel_status` | Reads a Reel container's `status_code` and says what to do next, plus this server's record of it; records a publish whose outcome was unknown as published when Meta reports `PUBLISHED` (see [Reels](#reels)). Sends nothing that changes anything at Meta. Params: `container_id`; omit it to list the containers this server created for the account in the last 7 days. |
+| `instagram_reel_status` | Reads a Reel container's `status_code` and says what to do next, plus this server's record of it; for a publish whose outcome was unknown, records it as published when Meta reports `PUBLISHED`, and looks for the Reel among recent media by its caption (see [Reels](#reels)). Sends nothing that changes anything at Meta. Params: `container_id`; omit it to list the containers this server created for the account in the last 7 days. |
 | `instagram_publish_reel` | **Posts publicly.** Publishes a Reel container that Meta reports `FINISHED`, once. Params: `container_id`, `dry_run`. |
 | `instagram_post_comment` | **Posts publicly.** One comment on the account's own post or Reel (for example a first comment). Params: `media_id`, `message`, `dry_run`. |
 
@@ -457,8 +457,26 @@ attempt; a damaged one leaves it open.
   the `container_id` records the container as published if Meta reports
   `PUBLISHED`. A `FINISHED` status, however long after the request, does
   not show that the request failed, so the container stays blocked for
-  good. Check `instagram_recent_media`; if the Reel is not live, post it
-  by creating a new Reel. This server never republishes that container.
+  good. This server never republishes that container.
+- **Finding a Reel whose publish result was lost.** For such a container
+  (and a `PUBLISHED` one with no known media id), `instagram_reel_status`
+  also sends one `GET /{ig-user-id}/media` with `since` set 5 minutes
+  before the container was created and `limit=50`, and looks for a
+  `REELS` item whose caption equals the one the container was created with
+  (line endings unified and outer whitespace dropped) and whose timestamp
+  is at most 5 minutes before the container's creation, to allow for clock
+  differences. The result's `live_check` then says:
+  - `found: true`, with `media_id`, `permalink` and `timestamp` (the
+    earliest match; any others are in `other_matches`). The container is
+    recorded as published.
+  - `found: false`: not live yet. Meta's listing can lag behind a publish,
+    so check again in a minute or two. If it stays not live, post it by
+    creating a new Reel.
+  - `found: "not checked"`: recent media could not be read in this call.
+
+  The caption is stored in the container's record for this. A Reel with
+  the same caption posted another way after the container was created
+  would also match.
 - **One upload, one publish and one comment at a time** per server.
 
 ### Comments
@@ -551,7 +569,8 @@ follows, `NON_FOLLOWER` is unfollows).
   and for an upload error; the `status` field's text; that comment
   `owner` is returned; the comment length limit; that the two allowlisted
   refusals arrive with those codes and subcodes; and that a published
-  container reports `PUBLISHED`.
+  container reports `PUBLISHED`. Caption matching for a lost publish
+  result was checked against the live media list of real Reels.
 
 ## Development
 
