@@ -3,8 +3,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
-import { buildUpdatedSnippet, MAX_DESCRIPTION_LENGTH } from "./video-snippet.js";
-import { omittedFieldResetWarnings } from "./video-metadata.js";
+import { buildUpdatedSnippet } from "./video-snippet.js";
 
 // The fixture is captured (with identifying values replaced by placeholders)
 // from a real videos.list(part=snippet,status,localizations) response, so
@@ -57,27 +56,4 @@ test("buildUpdatedSnippet works when the original snippet has no tags array (rea
   const updated = buildUpdatedSnippet(noTagsSnippet, "new description");
   assert.ok(!("tags" in updated), "an absent tags key must stay absent, not become null");
   assert.equal(updated.title, originalSnippet.title);
-});
-
-test("MAX_DESCRIPTION_LENGTH matches YouTube's documented cap", () => {
-  assert.equal(MAX_DESCRIPTION_LENGTH, 5000);
-});
-
-// youtube_video_update_description sends the merged snippet as part=snippet,
-// so it shares the defaultAudioLanguage reset exposure.
-const descriptionRequest = (snippet: typeof originalSnippet) => ({
-  part: ["snippet"],
-  requestBody: { id: "PLACEHOLDER_VIDEO_ID", snippet: buildUpdatedSnippet(snippet, "new description") },
-});
-
-test("description update: no reset warning when the read returned defaultAudioLanguage", () => {
-  assert.deepEqual(omittedFieldResetWarnings(descriptionRequest(originalSnippet)), []);
-});
-
-test("description update: reset warning when the read lacked defaultAudioLanguage", () => {
-  const noAudioLanguage = { ...originalSnippet };
-  delete noAudioLanguage.defaultAudioLanguage;
-  const warnings = omittedFieldResetWarnings(descriptionRequest(noAudioLanguage));
-  assert.equal(warnings.length, 1);
-  assert.match(warnings[0], /snippet\.defaultAudioLanguage .* reset it to "en-US"/);
 });

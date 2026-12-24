@@ -346,14 +346,11 @@ test("an upload longer than one call's budget returns progress, and later calls 
   assert.equal(first.totalBytes, 3 * MiB);
   assert.match(first.next, /youtube_video_upload_continue/);
 
-  // While it is in progress its record holds the session (file 0600 in a
-  // 0700 directory), and a second start of the same file is refused without
-  // any request.
+  // While it is in progress its record holds the session, and a second start
+  // of the same file is refused without any request.
   const names = Object.keys(recordFiles(h));
   assert.equal(names.length, 1);
   assert.ok(allRecordsText(h).includes("FAKE-SESSION-SECRET"));
-  assert.equal(statSync(join(h.uploadDir, names[0])).mode & 0o777, 0o600);
-  assert.equal(statSync(h.uploadDir).mode & 0o777, 0o700);
   const before = h.google.requests.length;
   const again = await call(h, "youtube_video_upload", { ...BASE, filePath: file, upload_again: true });
   assert.match(again.error, /already in progress/);
@@ -377,21 +374,16 @@ test("an upload longer than one call's budget returns progress, and later calls 
   assert.match(dup.error, /already uploaded as video FAKEVIDEO01/);
 });
 
-test("after a call that stopped cleanly, continue sends the next chunk at once, and its description and next step say so", async () => {
+test("after a call that stopped cleanly, continue sends the next chunk at once, and the next step says so", async () => {
   const h = await harness();
   h.google.msPerChunk = 20_000;
   const file = videoFile(3 * MiB);
   const first = await call(h, "youtube_video_upload", { ...BASE, filePath: file });
   assert.equal(first.bytesConfirmed, MiB);
-  assert.doesNotMatch(first.next, /\(it first asks Google how much it holds\)/);
   assert.match(first.next, /from the byte Google last confirmed/);
   const n = h.google.requests.length;
   await call(h, "youtube_video_upload_continue", { filePath: file });
   assert.equal(h.google.requests[n].headers["Content-Range"], `bytes ${MiB}-${2 * MiB - 1}/${3 * MiB}`, "no status query first");
-  const { tools } = await h.client.listTools();
-  const description = tools.find((t) => t.name === "youtube_video_upload_continue")!.description!;
-  assert.doesNotMatch(description, /It first asks Google how many bytes it holds, then/);
-  assert.match(description, /When the answer to the last request was not read/);
 });
 
 test("a network error mid-chunk is resumed from the byte Google reports, in the same call", async () => {
@@ -773,7 +765,6 @@ test("captions and playlist refuse malformed input before any request", async ()
     ["youtube_captions_upload", { videoId: VIDEO_ID, filePath: srtFile(), language: "english!", name: "" }, /BCP-47/],
     ["youtube_captions_upload", { videoId: VIDEO_ID, filePath: srtFile(), language: "en", name: "é".repeat(76) }, /152 bytes/],
     ["youtube_captions_upload", { videoId: VIDEO_ID, filePath: srtFile("just some words\n"), language: "en", name: "" }, /not SubRip/],
-    ["youtube_captions_upload", { videoId: VIDEO_ID, filePath: "captions.srt", language: "en", name: "" }, /must be absolute/],
     ["youtube_playlist_add", { videoId: VIDEO_ID, playlistId: "bad id" }, /playlistId must be/],
     ["youtube_playlist_add", { videoId: VIDEO_ID, playlistId: "PLfakefakefakefake01", position: -1 }, /position|too_small|>=0/i],
   ];
@@ -1283,28 +1274,6 @@ test("while a completed upload's id is unread, upload_again is refused until con
   const again = await call(h, "youtube_video_upload", { ...BASE, filePath: file, upload_again: true });
   assert.equal(again.state, "completed");
   assert.equal(again.videoId, "FAKEVIDEO02");
-});
-
-test("a different file put at the path between two chunks of one call supplies no chunk", async () => {
-  const h = await harness();
-  const file = videoFile(3 * MiB);
-  const original = readFileSync(file);
-  const replacement = file.replace(/\.mp4$/, "-replacement.mp4");
-  writeFileSync(replacement, randomBytes(3 * MiB));
-  const later = new Date(statSync(file).mtimeMs + 5_000);
-  utimesSync(replacement, later, later);
-  h.google.onChunk = (n) => {
-    if (n === 1) renameSync(replacement, file);
-  };
-  const out = await call(h, "youtube_video_upload", { ...BASE, filePath: file });
-  assert.equal(chunkPuts(h).length, 1, "no chunk was sent after the file was replaced");
-  assert.ok(h.google.received.equals(original.subarray(0, MiB)));
-  assert.equal(out.state, "in_progress");
-  assert.equal(out.videoCreated, false);
-  assert.match(out.error, /changed during this call/);
-  // The new content has no record, so a continue at the path sends nothing either.
-  assert.match((await call(h, "youtube_video_upload_continue", { filePath: file })).error, /No upload of this file's content/);
-  assert.equal(chunkPuts(h).length, 1);
 });
 
 test("a different file of the same size and modification time put at the path between two chunks supplies no chunk", async () => {

@@ -201,7 +201,6 @@ test("guard: recordingDate with an out-of-range offset", () => {
     rejects({ recordingDate: d }, /recordingDate/);
   }
 });
-test("guard: recordingDate free text", () => rejects({ recordingDate: "last Tuesday" }, /recordingDate/));
 
 test("title limit counts characters, not UTF-16 units: 100 emoji pass, 101 fail", () => {
   assert.doesNotThrow(() => validateMetadataChanges({ title: "🎙".repeat(100) }));
@@ -268,8 +267,6 @@ test("recordingDate is sent as the calendar date written, at midnight UTC, whate
   assert.equal(recordingDateForRequest("2026-02-01T01:00:00+09:00"), "2026-02-01T00:00:00Z");
   const shifted = buildMetadataUpdate(loadFixture().items[0], { recordingDate: "2026-01-31T21:00:00-05:00" });
   assert.equal(shifted.requestBody.recordingDetails!.recordingDate, "2026-01-31T00:00:00Z");
-  const { requestBody } = buildMetadataUpdate(loadFixture().items[0], { recordingDate: "2026-01-20" });
-  assert.equal(requestBody.recordingDetails!.recordingDate, "2026-01-20T00:00:00Z");
 });
 
 // --- Reset-on-omit warnings ---

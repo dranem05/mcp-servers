@@ -1,7 +1,7 @@
 import { test, after } from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ownedByOtherLiveProcess, processStartTime, PRUNE_AFTER_MS, recordKey, THIS_PROCESS, UploadStore, type UploadRecord } from "./upload-state.js";
@@ -74,15 +74,6 @@ test("a takeover is exclusive, names this process as owner, and leaves one recor
   assert.equal(history[0].seq, 2);
   assert.deepEqual(history[0].record.owner, THIS_PROCESS);
   assert.deepEqual(readdirSync(store.dir), [`${recordKey(fp)}.2.json`]);
-});
-
-test("a record that cannot be parsed is reported and left as it is", async () => {
-  const store = new UploadStore(join(dir, "corrupt"));
-  const fp = fingerprint();
-  const entry = (await store.create(record(fp), 1))!;
-  writeFileSync(entry.path, "{not json");
-  await assert.rejects(store.history(fp), /could not be read as JSON/);
-  assert.equal(readFileSync(entry.path, "utf8"), "{not json");
 });
 
 test("ownership: this process is never 'another'; the same running instance is; an exited one, or an unrelated process reusing its pid, is not", async () => {

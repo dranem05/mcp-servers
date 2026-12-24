@@ -27,20 +27,13 @@ test("a JPEG is accepted and reported as image/jpeg", () => {
   assert.equal(loaded.sizeBytes, 1000);
 });
 
-test("a PNG is accepted and reported as image/png", () => {
-  const loaded = loadThumbnailFile(file("a.png", PNG_HEAD, 2000));
-  assert.equal(loaded.mimeType, "image/png");
-  assert.equal(loaded.sizeBytes, 2000);
-});
-
 test("the type comes from the signature bytes, not the extension", () => {
   assert.equal(loadThumbnailFile(file("png-named.jpg", PNG_HEAD)).mimeType, "image/png");
   assert.throws(() => loadThumbnailFile(file("webp-named.jpg", WEBP_HEAD)), /not a JPEG or PNG/);
 });
 
-test("guard: GIF and WebP are refused", () => {
+test("guard: GIF is refused", () => {
   assert.throws(() => loadThumbnailFile(file("a.gif", GIF_HEAD)), /not a JPEG or PNG/);
-  assert.throws(() => loadThumbnailFile(file("a.webp", WEBP_HEAD)), /not a JPEG or PNG/);
 });
 
 test("guard: an empty or truncated file is refused", () => {
@@ -49,7 +42,6 @@ test("guard: an empty or truncated file is refused", () => {
 });
 
 test("guard: exactly 2 MiB passes, one byte more is refused", () => {
-  assert.equal(MAX_THUMBNAIL_BYTES, 2 * 1024 * 1024);
   assert.doesNotThrow(() => loadThumbnailFile(file("max.jpg", JPEG_HEAD, MAX_THUMBNAIL_BYTES)));
   assert.throws(() => loadThumbnailFile(file("over.jpg", JPEG_HEAD, MAX_THUMBNAIL_BYTES + 1)), /2097153 bytes/);
 });

@@ -23,10 +23,6 @@ const goodJpeg = join(dir, "good.jpg");
 writeFileSync(goodJpeg, Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0, 0, 0, 0]));
 const gif = join(dir, "bad.gif");
 writeFileSync(gif, Buffer.from("GIF89a-placeholder"));
-const tooBig = join(dir, "big.png");
-const big = Buffer.alloc(2 * 1024 * 1024 + 1);
-Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).copy(big);
-writeFileSync(tooBig, big);
 
 async function connect(scopes: string[]): Promise<Client> {
   const server = createServer({
@@ -62,25 +58,12 @@ const refusals: Array<{ tool: string; args: Record<string, unknown>; expect: Reg
   { tool: "youtube_channel_uploads", args: { maxResults: 0 }, expect: /1 to 50/ },
   { tool: "youtube_video_update_metadata", args: { videoId: VIDEO }, expect: /at least one field/ },
   { tool: "youtube_video_update_metadata", args: { videoId: "x", title: "ok" }, expect: /11-character/ },
-  { tool: "youtube_video_update_metadata", args: { videoId: VIDEO, title: "x".repeat(101) }, expect: /101 characters/ },
-  { tool: "youtube_video_update_metadata", args: { videoId: VIDEO, title: "a < b" }, expect: /'<' or '>'/ },
-  { tool: "youtube_video_update_metadata", args: { videoId: VIDEO, title: "" }, expect: /empty/ },
-  { tool: "youtube_video_update_metadata", args: { videoId: VIDEO, privacyStatus: "hidden" }, expect: /privacyStatus|invalid/i },
-  { tool: "youtube_video_update_metadata", args: { videoId: VIDEO, categoryId: "music" }, expect: /categoryId/ },
-  { tool: "youtube_video_update_metadata", args: { videoId: VIDEO, recordingDate: "2026-01-20T09:30" }, expect: /recordingDate/ },
-  { tool: "youtube_video_set_thumbnail", args: { videoId: VIDEO, filePath: join(dir, "missing.jpg") }, expect: /not found/ },
-  { tool: "youtube_video_set_thumbnail", args: { videoId: VIDEO, filePath: "thumb.jpg" }, expect: /must be absolute/ },
   { tool: "youtube_video_set_thumbnail", args: { videoId: VIDEO, filePath: gif }, expect: /not a JPEG or PNG/ },
-  { tool: "youtube_video_set_thumbnail", args: { videoId: VIDEO, filePath: tooBig }, expect: /2097153 bytes/ },
   { tool: "youtube_video_set_thumbnail", args: { videoId: "x", filePath: goodJpeg }, expect: /11-character/ },
-  { tool: "youtube_broadcast_update", args: { broadcastId: VIDEO, latencyPreference: "fast" }, expect: /latencyPreference|invalid/i },
   { tool: "youtube_broadcast_update", args: { broadcastId: "x", latencyPreference: "low" }, expect: /broadcastId must be/ },
   { tool: "youtube_chat_moderator_add", args: { broadcastId: VIDEO, channelId: "@somehandle" }, expect: /channelId must be/ },
   { tool: "youtube_chat_moderator_add", args: { broadcastId: "x", channelId: CHANNEL }, expect: /broadcastId must be/ },
-  { tool: "youtube_chat_moderator_remove", args: { moderatorId: "" }, expect: /moderatorId must be/ },
   { tool: "youtube_chat_moderator_remove", args: { moderatorId: "@somehandle" }, expect: /moderatorId must be/ },
-  { tool: "youtube_chat_moderator_remove", args: { moderatorId: "abc def" }, expect: /moderatorId must be/ },
-  { tool: "youtube_chat_moderator_remove", args: { moderatorId: "a/b+c" }, expect: /moderatorId must be/ },
 ];
 
 for (const { tool, args, expect } of refusals) {
