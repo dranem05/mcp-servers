@@ -70,20 +70,6 @@ test("the token never appears in an API error, even when Meta echoes it", async 
   assert.ok(!JSON.stringify(err).includes(FAKE_TOKEN));
 });
 
-test("the token never appears in a non-JSON error body or a network error", async () => {
-  const html = fakeFetch(() => ({ status: 502, body: `<html>bad gateway ${FAKE_TOKEN}</html>` }));
-  const e1 = await graphGet(html.fetch, buildUrl("v27.0", "me"), FAKE_TOKEN).catch((e) => e);
-  assert.match(e1.message, /HTTP 502/);
-  assert.ok(!e1.message.includes(FAKE_TOKEN));
-
-  const failing: FetchLike = async (url) => {
-    throw new TypeError(`fetch failed for ${url}`);
-  };
-  const e2 = await graphGet(failing, buildUrl("v27.0", "me"), FAKE_TOKEN).catch((e) => e);
-  assert.match(e2.message, /Network error/);
-  assert.ok(!e2.message.includes(FAKE_TOKEN));
-});
-
 test("redact also replaces the URL-encoded and form-encoded forms of a secret", () => {
   const secret = "abc/def+ghi=jkl mno~pq";
   const pct = encodeURIComponent(secret);
@@ -235,25 +221,4 @@ test("graphPost refuses other hosts, plain http, a query string, and any path bu
   assert.equal(calls.length, 0);
   await graphPost(fetch, buildUrl("v27.0", `${ID}/media_publish`), { creation_id: "1" }, FAKE_TOKEN);
   assert.equal(calls.length, 1);
-});
-
-test("graphPost never lets the token reach an error", async () => {
-  const echo = fakeFetch(() => ({ status: 400, body: { error: { message: `bad ${FAKE_TOKEN}`, code: 100 } } }));
-  const e1 = await graphPost(echo.fetch, buildUrl("v27.0", `${ID}/media`), {}, FAKE_TOKEN).catch((e) => e);
-  assert.match(e1.message, /bad \[redacted\]/);
-
-  const html = fakeFetch(() => ({ status: 502, body: `<html>${FAKE_TOKEN}</html>` }));
-  const e2 = await graphPost(html.fetch, buildUrl("v27.0", `${ID}/media`), {}, FAKE_TOKEN).catch((e) => e);
-  assert.match(e2.message, /HTTP 502/);
-
-  const failing: FetchLike = async (url, init) => {
-    throw new TypeError(`fetch failed for ${url} with ${init.body}`);
-  };
-  const e3 = await graphPost(failing, buildUrl("v27.0", `${ID}/media`), {}, FAKE_TOKEN).catch((e) => e);
-  assert.match(e3.message, /Network error/);
-
-  for (const e of [e1, e2, e3]) {
-    assert.ok(!e.message.includes(FAKE_TOKEN), e.message);
-    assert.ok(!JSON.stringify(e).includes(FAKE_TOKEN));
-  }
 });

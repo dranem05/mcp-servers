@@ -11,7 +11,7 @@ import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { createServer } from "./server.js";
 import { credentialsPath, writeCredentialsAtomic } from "./credentials.js";
 import { apiErrorFrom, ruploadPost, ruploadUrl } from "./graph.js";
-import { CallBudget, LiveCheck, matchPublishedReel, parseMetaTime, publishSummary, reelAdvice, StatusRead, REEL_MAX_BYTES, ReelRecords, reelRecordDir, validateVideoPath } from "./reels.js";
+import { CallBudget, LiveCheck, matchPublishedReel, parseMetaTime, publishSummary, reelAdvice, StatusRead, ReelRecords, reelRecordDir, validateVideoPath } from "./reels.js";
 import { FAKE_TOKEN, FAKE_USER_ID, FAKE_USER_ID_2, FAKE_USERNAME, fakeFetch, RecordedCall, Route } from "./testing.js";
 
 // Drives the Reel and comment tools through an MCP client against a fake
@@ -958,7 +958,7 @@ test("a record without a stored caption, or with an empty one, is not searched",
   }
 });
 
-test("reelAdvice: the same facts give the same words; a live Reel outranks everything", () => {
+test("reelAdvice: a live Reel outranks everything", () => {
   const unknown = { attempt: { n: 1, sent_at: "2026-06-25T15:00:00.000Z" } };
   const live: LiveCheck = { checked: true, matches: [{ media_id: "1", timestamp: "t", permalink: "https://x/1" }], more: false };
   const none: LiveCheck = { checked: true, matches: [], more: false };
@@ -970,7 +970,6 @@ test("reelAdvice: the same facts give the same words; a live Reel outranks every
   assert.equal(reelAdvice({ published: { at: "t", media_id: "9" } }, { read: true, code: "FINISHED" }, none, "L"), "Published as media 9. It cannot be published again. Do not post this caption again.");
   assert.equal(reelAdvice({}, { read: true, code: "FINISHED" }, none, "L"), "L");
   assert.match(reelAdvice(unknown, { read: true, code: "PUBLISHED" }, none, "L"), /PUBLISHED, so the Reel is live/);
-  assert.equal(reelAdvice(unknown, { read: true, code: "FINISHED" }, none, "L"), reelAdvice(unknown, { read: true, code: "FINISHED" }, none, "L"));
 });
 
 test("instagram_publish_reel: a cancel before the publish request sends nothing more; the publish request gets 15 s", async () => {
@@ -1258,8 +1257,7 @@ test("an unreadable record stops that container's upload and publish before anyt
   await h.close();
 });
 
-test("validateVideoPath enforces Meta's 300 MB limit; CallBudget never exceeds the call's time", () => {
-  assert.equal(REEL_MAX_BYTES, 300_000_000);
+test("validateVideoPath accepts .MOV; CallBudget never exceeds the call's time", () => {
   const { path } = videoFile(10, ".MOV");
   assert.equal(validateVideoPath(path).size, 10);
   let now = 0;

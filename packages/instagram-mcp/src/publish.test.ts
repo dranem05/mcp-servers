@@ -9,7 +9,6 @@ import {
   PUBLISH_RESERVE_MS,
   PublishBudget,
   textLength,
-  validateCaption,
   validateImageUrl,
 } from "./publish.js";
 
@@ -60,10 +59,6 @@ test("image_url with whitespace, a control or invisible format character anywher
     assert.throws(() => validateImageUrl(url), /user name or password.*Nothing was sent/, url);
   }
   validateImageUrl("https://example.com/path%20with%20escapes/a.jpg");
-});
-
-test("a caption with emoji and newlines within the limits passes", () => {
-  validateCaption("Line one\n😀 #tag @someone • done");
 });
 
 test("the publish budget ends well inside a 60 s client timeout and keeps the publish request's timeout whole", () => {

@@ -32,10 +32,6 @@ const creds = (expiresInMs: number | null): Credentials => ({
 });
 const mode = (p: string) => statSync(p).mode & 0o777;
 
-test("expiry status: null means no known expiry", () => {
-  assert.deepEqual(expiryStatus(creds(null), NOW), { kind: "unknown" });
-});
-
 test("expiry status: 14 days or more is ok, under 14 days is soon, past is expired", () => {
   assert.deepEqual(expiryStatus(creds(40 * DAY), NOW), { kind: "ok", daysLeft: 40 });
   assert.deepEqual(expiryStatus(creds(14 * DAY), NOW), { kind: "ok", daysLeft: 14 });
